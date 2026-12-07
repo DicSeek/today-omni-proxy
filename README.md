@@ -1,6 +1,6 @@
-# Today Codex Gateway
+# Today Omni Proxy (`today-codex-gateway`)
 
-`today-codex-gateway` 是一个 Rust 2024 本地网关，通过 Today AI 国服的原生设备工具通道，为 Codex 和 OpenAI 兼容客户端提供多轮工具调用。
+`today-omni-proxy` 是一个基于 Rust 2024 的全能 **Today AI 本地反代 / Today2API 网关**，通过 Today AI 国服原生设备工具通道（Device Tool RPC），为 **Codex CLI** 和各类 OpenAI 兼容客户端原生提供多轮、并行工具调用能力。
 
 - `/v1/responses` 支持 SSE、非流式 JSON、思考摘要、并行函数调用和 `apply_patch` 等自由格式工具。多行工具输入按原文传递。
 - `/v1/chat/completions` 支持流式和非流式工具调用，并通过 `reasoning_content` 返回思考内容。
