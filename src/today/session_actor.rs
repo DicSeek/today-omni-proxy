@@ -1,0 +1,1628 @@
+use std::{
+    collections::{HashMap, HashSet},
+    future::pending,
+    sync::{Arc, Mutex, Weak},
+    time::Duration,
+};
+
+use reqwest::StatusCode;
+use serde_json::Value;
+use tokio::{
+    sync::{Mutex as AsyncMutex, mpsc, oneshot, watch},
+    task::JoinSet,
+    time::{Instant, sleep_until, timeout},
+};
+use uuid::Uuid;
+
+use crate::{
+    bridge::{
+        ActorTurnEvent, NormalizedMessage, NormalizedTurnRequest, RecoveryMeta, RecoveryMode,
+        TokenUsage, ToolCallItem, ToolChoiceSpec, ToolOutputItem,
+        fallback_parser::{has_interruption_marker, parse_fallback_calls},
+        prompt_builder::{
+            ANTI_HIJACK_PREFIX, PromptPayload, build_prompt, split_prompt, truncate_tool_result,
+        },
+        tool_mapper::ToolMapper,
+    },
+    config::{GatewayConfig, MsgApiVersion},
+    security::{redact::redact_text, secret_store::StorageMode},
+};
+
+use super::{
+    account_pool::AccountPool,
+    device_pool::{DeviceLease, DevicePool},
+    http_client::{HttpErrorKind, MessagePart, SendMessage, TodayHttpClient, TodayHttpError},
+    ws_client::{
+        EventScope, InvocationRequest, MessageUpdate, TodayWsClient, WsEvent, parse_usage,
+    },
+};
+
+const MAX_BACKFILL_RECONNECTS: u8 = 3;
+const BACKFILL_POLL: Duration = Duration::from_millis(500);
+const HISTORY_BYTES: usize = 512 * 1024;
+const REBUILD_INSTRUCTION_BYTES: usize = 128 * 1024;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ActorState {
+    Idle,
+    Connecting,
+    Streaming,
+    CoalescingTools,
+    SuspendedWaitingTools,
+    CompletedIdle,
+    Rebuilding,
+    Failed,
+}
+
+pub struct TurnSubscription {
+    pub response_id: String,
+    pub model: String,
+    pub events: mpsc::UnboundedReceiver<ActorTurnEvent>,
+    pub recovery: watch::Receiver<RecoveryMeta>,
+}
+
+impl TurnSubscription {
+    pub fn into_event_stream(
+        self,
+    ) -> tokio_stream::wrappers::UnboundedReceiverStream<ActorTurnEvent> {
+        tokio_stream::wrappers::UnboundedReceiverStream::new(self.events)
+    }
+}
+
+struct Command {
+    request: NormalizedTurnRequest,
+    reply: oneshot::Sender<Result<TurnSubscription, TodayHttpError>>,
+}
+
+#[derive(Clone)]
+struct ActorHandle {
+    id: String,
+    sender: mpsc::Sender<Command>,
+}
+
+#[derive(Default)]
+struct Routes {
+    actors: HashMap<String, ActorHandle>,
+    calls: HashMap<String, ActorHandle>,
+    responses: HashMap<String, ActorHandle>,
+    sessions: HashMap<String, ActorHandle>,
+    tasks: JoinSet<()>,
+}
+
+struct ManagerInner {
+    config: GatewayConfig,
+    accounts: AccountPool,
+    devices: DevicePool,
+    http: TodayHttpClient,
+    routes: Mutex<Routes>,
+    stop: watch::Sender<bool>,
+    shutdown: AsyncMutex<()>,
+}
+
+#[derive(Clone)]
+pub struct SessionManager(Arc<ManagerInner>);
+
+impl SessionManager {
+    pub fn open(config: GatewayConfig, mode: StorageMode) -> Result<Self, TodayHttpError> {
+        let http = TodayHttpClient::new(&config)?;
+        let accounts = AccountPool::open(&config, mode)?;
+        let devices = DevicePool::open(&config, mode)?;
+        Self::new(config, accounts, devices, http)
+    }
+
+    pub fn new(
+        config: GatewayConfig,
+        accounts: AccountPool,
+        devices: DevicePool,
+        http: TodayHttpClient,
+    ) -> Result<Self, TodayHttpError> {
+        config.validate().map_err(|error| {
+            TodayHttpError::new(HttpErrorKind::Configuration, &error.to_string())
+        })?;
+        Ok(Self(Arc::new(ManagerInner {
+            config,
+            accounts,
+            devices,
+            http,
+            routes: Mutex::default(),
+            stop: watch::channel(false).0,
+            shutdown: AsyncMutex::default(),
+        })))
+    }
+
+    pub fn accounts(&self) -> &AccountPool {
+        &self.0.accounts
+    }
+
+    pub fn devices(&self) -> &DevicePool {
+        &self.0.devices
+    }
+
+    pub fn session_count(&self) -> usize {
+        self.0.routes.lock().unwrap().actors.len()
+    }
+
+    pub(crate) fn pending_tool_calls<'a>(
+        &self,
+        ids: impl IntoIterator<Item = &'a str>,
+    ) -> HashSet<&'a str> {
+        let routes = self.0.routes.lock().unwrap();
+        ids.into_iter()
+            .filter(|id| routes.calls.contains_key(*id))
+            .collect()
+    }
+
+    pub async fn shutdown(&self) {
+        let _shutdown = self.0.shutdown.lock().await;
+        let mut tasks = {
+            let mut routes = self.0.routes.lock().unwrap();
+            self.0.stop.send_replace(true);
+            std::mem::take(&mut routes.tasks)
+        };
+        tokio::join!(
+            self.0.accounts.shutdown(),
+            self.0.devices.shutdown(),
+            async { while tasks.join_next().await.is_some() {} },
+        );
+    }
+
+    pub async fn dispatch_turn(
+        &self,
+        request: NormalizedTurnRequest,
+    ) -> Result<TurnSubscription, TodayHttpError> {
+        let actor = {
+            let mut routes = self.0.routes.lock().unwrap();
+            if *self.0.stop.borrow() {
+                return Err(actor_error("Today session manager is shutting down"));
+            }
+            if !request.tool_outputs.is_empty() {
+                let mut actors = request.tool_outputs.iter().map(|output| {
+                    routes
+                        .calls
+                        .get(&output.call_id)
+                        .ok_or_else(|| actor_error("tool output has no suspended Today call"))
+                });
+                let found = actors.next().expect("at least one tool output")?;
+                for candidate in actors {
+                    if candidate?.id != found.id {
+                        return Err(actor_error(
+                            "tool outputs belong to different Today sessions",
+                        ));
+                    }
+                }
+                found.clone()
+            } else if let Some(actor) = request
+                .previous_response_id
+                .as_ref()
+                .and_then(|id| routes.responses.get(id))
+                .or_else(|| {
+                    request
+                        .session_key
+                        .as_ref()
+                        .and_then(|key| routes.sessions.get(key))
+                })
+                .filter(|actor| !actor.sender.is_closed())
+            {
+                actor.clone()
+            } else {
+                self.spawn_actor(&mut routes, request.session_key.as_deref())
+            }
+        };
+        let (reply, response) = oneshot::channel();
+        actor
+            .sender
+            .send(Command { request, reply })
+            .await
+            .map_err(|_| actor_error("Today session has closed"))?;
+        response
+            .await
+            .map_err(|_| actor_error("Today session has closed"))?
+    }
+
+    fn spawn_actor(&self, routes: &mut Routes, session_key: Option<&str>) -> ActorHandle {
+        let (sender, commands) = mpsc::channel(8);
+        let handle = ActorHandle {
+            id: Uuid::new_v4().to_string(),
+            sender,
+        };
+        routes.actors.insert(handle.id.clone(), handle.clone());
+        if let Some(key) = session_key {
+            routes.sessions.insert(key.into(), handle.clone());
+        }
+        let actor = TodaySessionActor::new(handle.id.clone(), Arc::downgrade(&self.0), &self.0);
+        while routes.tasks.try_join_next().is_some() {}
+        routes
+            .tasks
+            .spawn(actor.run(commands, self.0.stop.subscribe()));
+        handle
+    }
+}
+
+struct ActiveTurn {
+    events: mpsc::UnboundedSender<ActorTurnEvent>,
+    recovery: watch::Sender<RecoveryMeta>,
+    deadline: Instant,
+    text: String,
+    required_retry: bool,
+    pump_count: u8,
+    backfill_reconnects: u8,
+}
+
+struct PendingCall {
+    call: ToolCallItem,
+    upstream_id: Option<String>,
+    cancelled: bool,
+}
+
+#[derive(Default)]
+struct TextCursor {
+    text: String,
+    reasoning: String,
+}
+
+#[derive(Default)]
+struct RunCursor {
+    client_message_id: String,
+    run_id: Option<String>,
+    seen_events: HashSet<String>,
+    messages: HashMap<String, TextCursor>,
+    last_message_id: Option<String>,
+}
+
+pub struct TodaySessionActor {
+    id: String,
+    manager: Weak<ManagerInner>,
+    config: GatewayConfig,
+    accounts: AccountPool,
+    devices: DevicePool,
+    http: TodayHttpClient,
+    state: ActorState,
+    ws: Option<TodayWsClient>,
+    binding: Option<DeviceLease>,
+    mapper: Option<ToolMapper>,
+    model: String,
+    tool_choice: ToolChoiceSpec,
+    instructions: String,
+    history: Vec<NormalizedMessage>,
+    batch_history: Vec<NormalizedMessage>,
+    conversation_id: Option<String>,
+    cursor: RunCursor,
+    turn: Option<ActiveTurn>,
+    pending_calls: Vec<PendingCall>,
+    seen_invocations: HashSet<String>,
+    coalesce_start: Option<Instant>,
+    coalesce_deadline: Option<Instant>,
+    progress_deadline: Option<Instant>,
+    backfill_deadline: Option<Instant>,
+    idle_deadline: Instant,
+    batch_needs_rebuild: bool,
+    resumed_native: bool,
+}
+
+impl TodaySessionActor {
+    fn new(id: String, manager: Weak<ManagerInner>, deps: &ManagerInner) -> Self {
+        Self {
+            id,
+            manager,
+            config: deps.config.clone(),
+            accounts: deps.accounts.clone(),
+            devices: deps.devices.clone(),
+            http: deps.http.clone(),
+            state: ActorState::Idle,
+            ws: None,
+            binding: None,
+            mapper: None,
+            model: String::new(),
+            tool_choice: ToolChoiceSpec::Auto,
+            instructions: String::new(),
+            history: Vec::new(),
+            batch_history: Vec::new(),
+            conversation_id: None,
+            cursor: RunCursor::default(),
+            turn: None,
+            pending_calls: Vec::new(),
+            seen_invocations: HashSet::new(),
+            coalesce_start: None,
+            coalesce_deadline: None,
+            progress_deadline: None,
+            backfill_deadline: None,
+            idle_deadline: after(deps.config.session_idle_ttl_ms),
+            batch_needs_rebuild: false,
+            resumed_native: false,
+        }
+    }
+
+    async fn run(mut self, commands: mpsc::Receiver<Command>, mut stop: watch::Receiver<bool>) {
+        let stopping = tokio::select! {
+            biased;
+            _ = stop.wait_for(|stopping| *stopping) => true,
+            _ = self.process(commands) => false,
+        };
+        if stopping {
+            self.fail("Today session is shutting down");
+        }
+        if let Some(ws) = self.ws.take() {
+            ws.shutdown().await;
+        }
+    }
+
+    async fn process(&mut self, mut commands: mpsc::Receiver<Command>) {
+        loop {
+            let turn_deadline = self.turn.as_ref().map(|turn| turn.deadline);
+            let idle_deadline = self.turn.is_none().then_some(self.idle_deadline);
+            tokio::select! {
+                biased;
+                _ = wait_for(turn_deadline) => self.fail("Today turn timed out"),
+                _ = wait_for(idle_deadline) => break,
+                _ = wait_for(self.coalesce_deadline) => self.emit_batch(),
+                _ = wait_for(self.progress_deadline) => self.progress().await,
+                _ = wait_for(self.backfill_deadline) => {
+                    if let Err(error) = self.poll_backfill().await { self.fail(&error.to_string()); }
+                }
+                command = commands.recv() => {
+                    let Some(command) = command else { break };
+                    self.handle_command(command).await;
+                }
+                event = next_ws(&mut self.ws) => {
+                    let action = async {
+                        if let Some(event) = event { self.handle_ws(event).await }
+                        else { self.disconnected().await; Ok(()) }
+                    };
+                    let result = if let Some(deadline) = turn_deadline {
+                        tokio::time::timeout_at(deadline, action).await
+                            .unwrap_or_else(|_| Err(actor_error("Today turn timed out")))
+                    } else {
+                        action.await
+                    };
+                    if let Err(error) = result { self.fail(&error.to_string()); }
+                }
+            }
+            if self.state == ActorState::Failed {
+                break;
+            }
+        }
+    }
+
+    async fn handle_command(&mut self, command: Command) {
+        if command.reply.is_closed() {
+            return;
+        }
+        let allowed = if command.request.tool_outputs.is_empty() {
+            matches!(self.state, ActorState::Idle | ActorState::CompletedIdle)
+        } else {
+            matches!(
+                self.state,
+                ActorState::SuspendedWaitingTools | ActorState::Rebuilding
+            )
+        };
+        if !allowed {
+            let _ = command.reply.send(Err(actor_error(
+                "Today session is busy or waiting for tool outputs",
+            )));
+            return;
+        }
+        if let Err(error) = self.validate_outputs(&command.request.tool_outputs) {
+            let _ = command.reply.send(Err(error));
+            return;
+        }
+        let mapper = if command.request.tool_outputs.is_empty() {
+            match ToolMapper::new(
+                &command.request.tools,
+                &command.request.tool_choice,
+                self.config.allow_cloud_web_search,
+            ) {
+                Ok(mapper) => Some(mapper),
+                Err(error) => {
+                    let _ = command.reply.send(Err(TodayHttpError::new(
+                        HttpErrorKind::Configuration,
+                        &error.to_string(),
+                    )));
+                    return;
+                }
+            }
+        } else {
+            None
+        };
+        let response_id = format!("resp_{}", Uuid::new_v4().simple());
+        let (events, receiver) = mpsc::unbounded_channel();
+        let (recovery, recovery_updates) = watch::channel(RecoveryMeta::default());
+        self.turn = Some(ActiveTurn {
+            events,
+            recovery,
+            deadline: after(self.config.turn_timeout_ms),
+            text: String::new(),
+            required_retry: false,
+            pump_count: 0,
+            backfill_reconnects: 0,
+        });
+        let session_key = command.request.session_key.clone();
+        let requested_model = command.request.model.trim().to_owned();
+        let limit = Duration::from_millis(self.config.turn_timeout_ms);
+        let result = timeout(limit, async {
+            if let Some(mapper) = mapper {
+                self.begin(command.request, mapper).await
+            } else {
+                self.resume(command.request).await
+            }
+        })
+        .await
+        .unwrap_or_else(|_| Err(actor_error("Today turn setup timed out")));
+        match result {
+            Ok(()) => {
+                self.register_response(&response_id, session_key);
+                let _ = command.reply.send(Ok(TurnSubscription {
+                    response_id,
+                    model: if requested_model.is_empty() {
+                        self.model.clone()
+                    } else {
+                        requested_model
+                    },
+                    events: receiver,
+                    recovery: recovery_updates,
+                }));
+            }
+            Err(error) => {
+                self.fail(&error.to_string());
+                let _ = command.reply.send(Err(error));
+            }
+        }
+    }
+
+    fn validate_outputs(&self, outputs: &[ToolOutputItem]) -> Result<(), TodayHttpError> {
+        if outputs.is_empty() {
+            return Ok(());
+        }
+        let mut ids = HashSet::new();
+        for output in outputs {
+            if !ids.insert(output.call_id.as_str())
+                || !self
+                    .pending_calls
+                    .iter()
+                    .any(|pending| pending.call.call_id == output.call_id)
+            {
+                return Err(actor_error("unexpected or duplicate Today tool output"));
+            }
+        }
+        if self
+            .pending_calls
+            .iter()
+            .any(|pending| !pending.cancelled && !ids.contains(pending.call.call_id.as_str()))
+        {
+            return Err(actor_error(
+                "outputs for all pending Today tool calls are required",
+            ));
+        }
+        Ok(())
+    }
+
+    async fn begin(
+        &mut self,
+        request: NormalizedTurnRequest,
+        mapper: ToolMapper,
+    ) -> Result<(), TodayHttpError> {
+        self.state = ActorState::Connecting;
+        self.model = self.accounts.resolve_model_id(&request.model);
+        self.tool_choice = request.tool_choice;
+        let instructions_changed =
+            self.instructions != request.instructions && !request.instructions.is_empty();
+        if instructions_changed {
+            self.instructions = request.instructions;
+        }
+        self.mapper = Some(mapper);
+        self.ensure_connected(request.preferred_account_id.as_deref())
+            .await?;
+        let new_task = self.conversation_id.is_none();
+        let fresh = self.fresh_messages(request.messages);
+        let instructions = if new_task || instructions_changed {
+            self.instructions.clone()
+        } else {
+            String::new()
+        };
+        if new_task {
+            self.post_new_task(
+                &instructions,
+                &fresh,
+                request.preferred_account_id.as_deref(),
+            )
+            .await?;
+        } else {
+            self.post_prompt(&instructions, &fresh, false).await?;
+        }
+        self.extend_history(fresh);
+        Ok(())
+    }
+
+    async fn resume(&mut self, request: NormalizedTurnRequest) -> Result<(), TodayHttpError> {
+        let mut native = self.state == ActorState::SuspendedWaitingTools
+            && self.ws.as_ref().is_some_and(|ws| !ws.is_closed());
+        if !request.instructions.is_empty() {
+            self.instructions = request.instructions;
+        }
+        if !request.model.is_empty() {
+            self.model = self.accounts.resolve_model_id(&request.model);
+        }
+        let mut outputs: HashMap<_, _> = request
+            .tool_outputs
+            .into_iter()
+            .map(|output| (output.call_id.clone(), output))
+            .collect();
+        let pending = std::mem::take(&mut self.pending_calls);
+        self.remove_call_routes(&pending);
+        self.progress_deadline = None;
+        let mut results = Vec::new();
+        for call in pending {
+            let Some(output) = outputs
+                .remove(&call.call.call_id)
+                .filter(|_| !call.cancelled)
+            else {
+                continue;
+            };
+            let text = output
+                .output
+                .as_str()
+                .map(str::to_owned)
+                .unwrap_or_else(|| output.output.to_string());
+            let shortened = truncate_tool_result(&text, self.config.tool_result_max_bytes);
+            let data = if shortened == text {
+                output.output
+            } else {
+                Value::String(shortened.clone())
+            };
+            let label = if output.is_error {
+                "tool error"
+            } else {
+                "tool result"
+            };
+            let context = if output.is_error {
+                redact_text(&shortened)
+            } else {
+                shortened.clone()
+            };
+            self.batch_history.push(NormalizedMessage::new(
+                label,
+                format!("{} ({}):\n{context}", call.call.name, call.call.call_id),
+            ));
+            results.push((call.upstream_id, output.is_error, data, shortened));
+        }
+        let fresh = self.fresh_messages(request.messages);
+        self.batch_history.extend(fresh);
+        if native {
+            let ws = self.ws.as_ref().expect("live WebSocket");
+            for (upstream, is_error, data, text) in results {
+                let Some(id) = upstream else {
+                    native = false;
+                    break;
+                };
+                let outcome = if is_error {
+                    Err(text.as_str())
+                } else {
+                    Ok(data)
+                };
+                if ws.send_invocation_result(&id, outcome).await.is_err() {
+                    native = false;
+                    break;
+                }
+            }
+        }
+        if native {
+            self.state = ActorState::Streaming;
+            self.resumed_native = true;
+            Ok(())
+        } else {
+            self.rebuild().await
+        }
+    }
+
+    async fn ensure_connected(&mut self, preferred: Option<&str>) -> Result<(), TodayHttpError> {
+        let mapper = self.mapper.as_ref().expect("turn has a tool mapper");
+        if let Some(lease) = &mut self.binding {
+            let result = async {
+                let jwt = self.accounts.jwt(lease.account_id()).await?;
+                if self.ws.as_ref().is_none_or(TodayWsClient::is_closed) {
+                    self.ws = Some(
+                        TodayWsClient::connect(&self.config, &self.http, &jwt, lease.device_id())
+                            .await?,
+                    );
+                }
+                lease.sync_tools(&jwt, mapper).await
+            }
+            .await;
+            if let Err(error) = &result {
+                self.accounts
+                    .record_request_error(lease.account_id(), error)?;
+            }
+            return result;
+        }
+        let mut failure = actor_error("no usable Today account or connector device");
+        for account in self.accounts.ranked_accounts(&self.model, preferred) {
+            let attempt = async {
+                let jwt = self.accounts.jwt(&account).await?;
+                let mut lease = self
+                    .devices
+                    .acquire(&account, &jwt, &mapper.tools_hash)
+                    .await?;
+                let ws = TodayWsClient::connect(&self.config, &self.http, &jwt, lease.device_id())
+                    .await?;
+                lease.sync_tools(&jwt, mapper).await?;
+                Ok((lease, ws))
+            }
+            .await;
+            match attempt {
+                Ok((lease, ws)) => {
+                    self.binding = Some(lease);
+                    self.ws = Some(ws);
+                    return Ok(());
+                }
+                Err(error) => {
+                    self.accounts.record_request_error(&account, &error)?;
+                    failure = error;
+                }
+            }
+        }
+        Err(failure)
+    }
+
+    async fn post_new_task(
+        &mut self,
+        instructions: &str,
+        messages: &[NormalizedMessage],
+        preferred: Option<&str>,
+    ) -> Result<(), TodayHttpError> {
+        let mut remaining = self.accounts.snapshots().len().max(1);
+        loop {
+            remaining -= 1;
+            match self.post_prompt(instructions, messages, true).await {
+                Err(error)
+                    if error.status == Some(StatusCode::TOO_MANY_REQUESTS) && remaining > 0 =>
+                {
+                    if self
+                        .accounts
+                        .ranked_accounts(&self.model, preferred)
+                        .is_empty()
+                    {
+                        return Err(error);
+                    }
+                    self.ws.take();
+                    self.binding.take();
+                    self.ensure_connected(preferred).await?;
+                }
+                outcome => return outcome,
+            }
+        }
+    }
+
+    async fn post_prompt(
+        &mut self,
+        instructions: &str,
+        messages: &[NormalizedMessage],
+        new_task: bool,
+    ) -> Result<(), TodayHttpError> {
+        let mapper = self.mapper.as_ref().expect("turn has a tool mapper");
+        let supports_attachments = self.config.msg_api_version != MsgApiVersion::V3;
+        let make_prompt = |threshold| {
+            if new_task || !instructions.is_empty() || self.tool_choice != ToolChoiceSpec::Auto {
+                build_prompt(instructions, messages, &self.tool_choice, mapper, threshold)
+            } else {
+                let text = messages
+                    .iter()
+                    .map(|message| message.content.as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n\n");
+                split_prompt(text, ANTI_HIJACK_PREFIX, "", threshold)
+            }
+        };
+        let threshold = if supports_attachments {
+            self.config.attachment_threshold_bytes
+        } else {
+            usize::MAX
+        };
+        let mut prompt = make_prompt(threshold);
+        let client_message_id = Uuid::new_v4().to_string();
+        let conversation_id = if new_task {
+            None
+        } else {
+            self.conversation_id.clone()
+        };
+        let lease = self.binding.as_ref().expect("connected actor has a lease");
+        let account = lease.account_id();
+        let device = lease.device_id();
+        let receipt = loop {
+            let parts = self.upload_parts(account, device, &prompt).await?;
+            let message = SendMessage {
+                client_message_id: client_message_id.clone(),
+                conversation_id: conversation_id.clone(),
+                parts,
+            };
+            let pin = lease.pin();
+            let http = self.http.clone();
+            let device_id = device.to_owned();
+            let attempt = self
+                .accounts
+                .run_with_model_lock(account, &self.model, move |jwt| async move {
+                    let _pin = pin;
+                    http.send_message(&jwt, &device_id, &message).await
+                })
+                .await;
+            match attempt {
+                Ok(receipt) => break receipt,
+                Err(error)
+                    if supports_attachments
+                        && error.status == Some(StatusCode::PAYLOAD_TOO_LARGE)
+                        && prompt.attachment.is_none()
+                        && !prompt.text.is_empty() =>
+                {
+                    prompt = make_prompt(0);
+                }
+                Err(error) => return Err(error),
+            }
+        };
+        self.conversation_id = receipt.conversation_id.or(conversation_id);
+        self.cursor = RunCursor {
+            client_message_id,
+            run_id: receipt.run_id,
+            ..RunCursor::default()
+        };
+        self.seen_invocations.clear();
+        self.resumed_native = false;
+        self.backfill_deadline = None;
+        self.state = ActorState::Streaming;
+        Ok(())
+    }
+
+    async fn upload_parts(
+        &self,
+        account: &str,
+        device: &str,
+        prompt: &PromptPayload,
+    ) -> Result<Vec<MessagePart>, TodayHttpError> {
+        let mut parts = vec![MessagePart::Text {
+            text: prompt.text.clone(),
+        }];
+        if let Some(attachment) = &prompt.attachment {
+            let jwt = self.accounts.jwt(account).await?;
+            let file_ref = self
+                .http
+                .upload_file(&jwt, device, attachment)
+                .await
+                .map_err(|error| {
+                    self.accounts
+                        .record_request_error(account, &error)
+                        .err()
+                        .unwrap_or(error)
+                })?;
+            parts.push(MessagePart::File { file_ref });
+        }
+        Ok(parts)
+    }
+
+    async fn rebuild(&mut self) -> Result<(), TodayHttpError> {
+        self.state = ActorState::Rebuilding;
+        self.set_recovery(RecoveryMode::Rebuilt);
+        self.ws.take();
+        self.backfill_deadline = None;
+        if let Err(error) = self.ensure_connected(None).await {
+            let preferred = self
+                .binding
+                .take()
+                .map(|lease| lease.account_id().to_owned());
+            self.ws.take();
+            if preferred.is_none() {
+                return Err(error);
+            }
+            self.ensure_connected(preferred.as_deref()).await?;
+        }
+        let instructions = truncate_tool_result(&self.instructions, REBUILD_INSTRUCTION_BYTES);
+        let mut history = self.history.clone();
+        history.extend(self.batch_history.iter().cloned());
+        history.push(NormalizedMessage::new(
+            "system", "Continue the previous task using the tool results in this context. Avoid repeating completed actions.",
+        ));
+        self.post_new_task(&instructions, &history, None).await
+    }
+
+    async fn handle_ws(&mut self, event: WsEvent) -> Result<(), TodayHttpError> {
+        match event {
+            WsEvent::Message(update) => {
+                let is_done = update.is_done;
+                let usage = update.usage.clone();
+                let matches = self.matches_scope(&update.scope);
+                self.apply_message(update);
+                if is_done
+                    && matches
+                    && self.state == ActorState::Streaming
+                    && self
+                        .turn
+                        .as_ref()
+                        .is_some_and(|turn| !turn.text.trim().is_empty())
+                {
+                    self.upstream_terminal(Ok(usage.unwrap_or_default()))
+                        .await?;
+                }
+            }
+            WsEvent::Presentation(scope) if self.is_running() && self.matches_scope(&scope) => {
+                self.observe_scope(&scope)
+            }
+            WsEvent::Completed { scope, usage } if self.matches_scope(&scope) => {
+                if self.is_running() {
+                    self.observe_scope(&scope);
+                }
+                self.upstream_terminal(Ok(usage)).await?;
+            }
+            WsEvent::Failed { scope, message } if self.matches_scope(&scope) => {
+                self.upstream_terminal(Err(message)).await?;
+            }
+            WsEvent::Invocation(request) => self.receive_invocation(request).await?,
+            WsEvent::InvocationCancel(id) => self.cancel_invocation(&id),
+            _ => {}
+        }
+        Ok(())
+    }
+
+    async fn upstream_terminal(
+        &mut self,
+        outcome: Result<TokenUsage, String>,
+    ) -> Result<(), TodayHttpError> {
+        match self.state {
+            ActorState::CoalescingTools => self.batch_needs_rebuild = true,
+            ActorState::SuspendedWaitingTools => self.mark_rebuilding(),
+            ActorState::Streaming => match outcome {
+                Ok(usage) => self.finish(usage).await?,
+                Err(_) if self.resumed_native => self.rebuild().await?,
+                Err(message) => self.fail(&message),
+            },
+            _ => {}
+        }
+        Ok(())
+    }
+
+    async fn receive_invocation(
+        &mut self,
+        request: InvocationRequest,
+    ) -> Result<(), TodayHttpError> {
+        let ws = self.ws.as_ref().expect("invocation has a WebSocket");
+        if ws.send_invocation_ack(&request).await.is_err() {
+            self.disconnected().await;
+            return Ok(());
+        }
+        if self.seen_invocations.contains(&request.invocation_id) {
+            return Ok(());
+        }
+        let scope = EventScope {
+            conversation_id: request.conversation_id,
+            run_id: request.run_id,
+            client_message_id: request.client_message_id,
+            origin_client_message_ids: Vec::new(),
+        };
+        let mapped = if self.is_running() && self.matches_scope(&scope) {
+            self.mapper.as_ref().and_then(|mapper| {
+                mapper
+                    .tool_call(
+                        format!("call_{}", Uuid::new_v4().simple()),
+                        &request.capability_id,
+                        request.args,
+                    )
+                    .ok()
+            })
+        } else {
+            None
+        };
+        let Some(call) = mapped else {
+            let _ = ws
+                .send_invocation_result(
+                    &request.invocation_id,
+                    Err("tool is unavailable in this turn"),
+                )
+                .await;
+            return Ok(());
+        };
+        self.observe_scope(&scope);
+        self.seen_invocations.insert(request.invocation_id.clone());
+        self.pending_calls.push(PendingCall {
+            call,
+            upstream_id: Some(request.invocation_id),
+            cancelled: false,
+        });
+        self.state = ActorState::CoalescingTools;
+        self.backfill_deadline = None;
+        let now = Instant::now();
+        let started = *self.coalesce_start.get_or_insert(now);
+        self.coalesce_deadline = Some(
+            (now + Duration::from_millis(self.config.coalesce_window_ms))
+                .min(started + Duration::from_millis(self.config.coalesce_max_ms)),
+        );
+        Ok(())
+    }
+
+    fn cancel_invocation(&mut self, id: &str) {
+        if self.state == ActorState::CoalescingTools {
+            self.pending_calls
+                .retain(|call| call.upstream_id.as_deref() != Some(id));
+            if self.pending_calls.is_empty() {
+                self.coalesce_start = None;
+                self.coalesce_deadline = None;
+                if self.batch_needs_rebuild {
+                    self.fail("Today run ended after cancelling its pending tools");
+                } else {
+                    self.state = ActorState::Streaming;
+                }
+            }
+        } else if let Some(call) = self
+            .pending_calls
+            .iter_mut()
+            .find(|call| call.upstream_id.as_deref() == Some(id))
+        {
+            call.cancelled = true;
+        }
+    }
+
+    fn emit_batch(&mut self) {
+        self.coalesce_start = None;
+        self.coalesce_deadline = None;
+        self.backfill_deadline = None;
+        let calls: Vec<_> = self
+            .pending_calls
+            .iter()
+            .map(|pending| pending.call.clone())
+            .collect();
+        if let Some(turn) = self.turn.take() {
+            let previous_batch = std::mem::take(&mut self.batch_history);
+            self.extend_history(previous_batch);
+            if !turn.text.is_empty() {
+                self.extend_history(vec![NormalizedMessage::new("assistant", turn.text)]);
+            }
+            self.batch_history = calls
+                .iter()
+                .map(|call| {
+                    let arguments = truncate_tool_result(
+                        &call.arguments.to_string(),
+                        self.config.tool_result_max_bytes,
+                    );
+                    NormalizedMessage::new(
+                        "assistant tool call",
+                        format!("{} ({}):\n{arguments}", call.name, call.call_id),
+                    )
+                })
+                .collect();
+            self.register_calls(&calls);
+            if self.batch_needs_rebuild {
+                self.mark_rebuilding();
+            } else {
+                self.state = ActorState::SuspendedWaitingTools;
+                self.progress_deadline = Some(after(self.config.progress_interval_ms));
+            }
+            self.batch_needs_rebuild = false;
+            self.idle_deadline = after(self.config.session_idle_ttl_ms);
+            let _ = turn.events.send(ActorTurnEvent::ToolCalls(calls));
+        }
+    }
+
+    async fn progress(&mut self) {
+        let Some(ws) = &self.ws else {
+            self.mark_rebuilding();
+            return;
+        };
+        for call in &self.pending_calls {
+            if !call.cancelled
+                && let Some(id) = &call.upstream_id
+                && ws.send_invocation_progress(id).await.is_err()
+            {
+                self.mark_rebuilding();
+                return;
+            }
+        }
+        self.progress_deadline = Some(after(self.config.progress_interval_ms));
+    }
+
+    fn mark_rebuilding(&mut self) {
+        self.ws.take();
+        self.progress_deadline = None;
+        self.state = ActorState::Rebuilding;
+    }
+
+    async fn disconnected(&mut self) {
+        self.ws.take();
+        match self.state {
+            ActorState::SuspendedWaitingTools => self.mark_rebuilding(),
+            ActorState::CoalescingTools => self.batch_needs_rebuild = true,
+            ActorState::Streaming => {
+                if let Err(error) = self.recover_stream().await {
+                    self.fail(&error.to_string());
+                }
+            }
+            _ => {}
+        }
+    }
+
+    async fn recover_stream(&mut self) -> Result<(), TodayHttpError> {
+        let deadline = self.turn.as_ref().expect("streaming turn").deadline;
+        if self.conversation_id.is_none() && self.resumed_native {
+            return self.rebuild().await;
+        }
+        loop {
+            let turn = self.turn.as_mut().expect("streaming turn");
+            if turn.backfill_reconnects >= MAX_BACKFILL_RECONNECTS {
+                return Err(actor_error(
+                    "Today streaming WebSocket could not be recovered",
+                ));
+            }
+            turn.backfill_reconnects += 1;
+            let recovered = tokio::time::timeout_at(deadline, async {
+                let lease = self.binding.as_mut().expect("streaming connector");
+                let conversation = self.conversation_id.as_deref().ok_or_else(|| {
+                    actor_error("Today run has no conversation cursor for backfill")
+                })?;
+                let jwt = self.accounts.jwt(lease.account_id()).await?;
+                let device_id = lease.device_id();
+                let (ws, history) = tokio::join!(
+                    TodayWsClient::connect(&self.config, &self.http, &jwt, device_id),
+                    self.http
+                        .list_conversation_messages(&jwt, device_id, conversation),
+                );
+                let ws = ws?;
+                lease
+                    .sync_tools(&jwt, self.mapper.as_ref().expect("turn has a mapper"))
+                    .await?;
+                Ok::<_, TodayHttpError>((ws, history))
+            })
+            .await;
+            match recovered {
+                Ok(Ok((ws, history))) => {
+                    self.ws = Some(ws);
+                    self.set_recovery(RecoveryMode::L1Backfill);
+                    self.backfill_deadline = Some(Instant::now() + BACKFILL_POLL);
+                    self.receive_backfill(history).await?;
+                    return Ok(());
+                }
+                Ok(Err(error)) if error.kind == HttpErrorKind::Transport => {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                Ok(Err(error)) => return Err(error),
+                Err(_) => return Err(actor_error("Today stream recovery timed out")),
+            }
+        }
+    }
+
+    async fn poll_backfill(&mut self) -> Result<(), TodayHttpError> {
+        self.backfill_deadline = None;
+        let lease = self.binding.as_ref().expect("backfill has a connector");
+        let Some(conversation) = &self.conversation_id else {
+            return Ok(());
+        };
+        let deadline = self.turn.as_ref().expect("backfill has a turn").deadline;
+        let history = tokio::time::timeout_at(deadline, async {
+            let jwt = self.accounts.jwt(lease.account_id()).await?;
+            self.http
+                .list_conversation_messages(&jwt, lease.device_id(), conversation)
+                .await
+        })
+        .await
+        .map_err(|_| actor_error("Today history backfill timed out"))?;
+        self.receive_backfill(history).await?;
+        if self.state == ActorState::Streaming
+            && self
+                .turn
+                .as_ref()
+                .is_some_and(|turn| turn.recovery.borrow().mode != RecoveryMode::None)
+        {
+            self.backfill_deadline = Some(Instant::now() + BACKFILL_POLL);
+        }
+        Ok(())
+    }
+
+    async fn receive_backfill(
+        &mut self,
+        result: Result<Vec<Value>, TodayHttpError>,
+    ) -> Result<(), TodayHttpError> {
+        match result {
+            Ok(history) => self.apply_backfill(&history).await,
+            Err(error)
+                if error.kind == HttpErrorKind::Transport
+                    || error.status.is_some_and(|status| {
+                        status == StatusCode::NOT_FOUND || status.is_server_error()
+                    }) =>
+            {
+                Ok(())
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    async fn apply_backfill(&mut self, history: &[Value]) -> Result<(), TodayHttpError> {
+        let mut within_run = false;
+        let mut terminal = None;
+        for entry in history {
+            let mut update = MessageUpdate::from_value(entry);
+            let message = entry.get("message").unwrap_or(entry);
+            let is_user = message["role"] == "user" || message["author"]["role"] == "user";
+            if is_user {
+                within_run = self.matches_cloud_scope(&update.scope)
+                    && update
+                        .scope
+                        .matches_client_message(&self.cursor.client_message_id);
+                continue;
+            }
+            if !self.matches_cloud_scope(&update.scope) {
+                continue;
+            }
+            let matches_client = !update.scope.origin_client_message_ids.is_empty()
+                && update
+                    .scope
+                    .matches_client_message(&self.cursor.client_message_id)
+                || update.scope.client_message_id.as_deref()
+                    == Some(&self.cursor.client_message_id);
+            let matches_run = (self.cursor.run_id.is_some()
+                && self.cursor.run_id == update.scope.run_id)
+                || update
+                    .message_id
+                    .as_ref()
+                    .is_some_and(|id| self.cursor.messages.contains_key(id));
+            if !(matches_client || matches_run || within_run && self.matches_scope(&update.scope)) {
+                continue;
+            }
+            if matches_run {
+                update.scope.client_message_id = None;
+            }
+            self.apply_message(update);
+            let status = entry["runStatus"]
+                .as_str()
+                .or_else(|| entry["run"]["status"].as_str())
+                .or_else(|| message["status"].as_str());
+            match status {
+                Some("failed" | "cancelled" | "canceled") => {
+                    terminal = Some(Err("Today run failed during recovery".into()))
+                }
+                Some("completed" | "done" | "succeeded") => {
+                    terminal = Some(Ok(parse_usage(
+                        entry
+                            .get("usage")
+                            .or_else(|| entry["run"].get("usage"))
+                            .unwrap_or(entry),
+                    )));
+                }
+                _ if entry["completed"] == true => terminal = Some(Ok(TokenUsage::default())),
+                _ => {}
+            }
+        }
+        if let Some(terminal) = terminal {
+            self.upstream_terminal(terminal).await?;
+        }
+        Ok(())
+    }
+
+    fn apply_message(&mut self, update: MessageUpdate) {
+        if !self.is_running() || !self.matches_scope(&update.scope) {
+            return;
+        }
+        self.observe_scope(&update.scope);
+        if !update.has_content() {
+            return;
+        }
+        if let Some(id) = update.event_id
+            && !self.cursor.seen_events.insert(id)
+        {
+            return;
+        }
+        let message_id = if let Some(id) = update.message_id {
+            self.cursor.last_message_id = Some(id.clone());
+            if !self.cursor.messages.contains_key(&id)
+                && let Some(cursor) = self.cursor.messages.remove("")
+            {
+                self.cursor.messages.insert(id.clone(), cursor);
+            }
+            id
+        } else {
+            self.cursor.last_message_id.clone().unwrap_or_default()
+        };
+        let cursor = self.cursor.messages.entry(message_id).or_default();
+        let reasoning = append_update(
+            &mut cursor.reasoning,
+            update.reasoning,
+            update.reasoning_delta,
+        );
+        let text = append_update(&mut cursor.text, update.text, update.text_delta);
+        if let Some(turn) = &mut self.turn {
+            if let Some(reasoning) = reasoning {
+                let _ = turn.events.send(ActorTurnEvent::ReasoningDelta(reasoning));
+            }
+            if let Some(text) = text {
+                turn.text.push_str(&text);
+                let _ = turn.events.send(ActorTurnEvent::TextDelta(text));
+            }
+        }
+    }
+
+    async fn finish(&mut self, usage: TokenUsage) -> Result<(), TodayHttpError> {
+        let turn = self.turn.as_ref().expect("running turn");
+        let mapper = self.mapper.as_ref().expect("turn has a tool mapper");
+        let fallback: Vec<_> = parse_fallback_calls(&turn.text, self.config.enable_dsml_fallback)
+            .into_iter()
+            .filter_map(|candidate| {
+                let capability = mapper
+                    .capability_id(&candidate.capability_id)
+                    .unwrap_or(&candidate.capability_id);
+                mapper
+                    .tool_call(
+                        format!("call_{}", Uuid::new_v4().simple()),
+                        capability,
+                        candidate.args,
+                    )
+                    .ok()
+                    .map(|call| PendingCall {
+                        call,
+                        upstream_id: None,
+                        cancelled: false,
+                    })
+            })
+            .collect();
+        if !fallback.is_empty() {
+            self.pending_calls = fallback;
+            self.batch_needs_rebuild = true;
+            self.emit_batch();
+            return Ok(());
+        }
+        let required = matches!(
+            self.tool_choice,
+            ToolChoiceSpec::Required | ToolChoiceSpec::Named(_)
+        ) && !mapper.tools.is_empty()
+            && self.seen_invocations.is_empty()
+            && !self.resumed_native;
+        let retry_required = required && !turn.required_retry;
+        let pump = !required
+            && self.config.enable_auto_pump
+            && turn.pump_count < 2
+            && has_interruption_marker(&turn.text);
+        if retry_required || pump {
+            let turn = self.turn.as_mut().expect("running turn");
+            turn.required_retry |= retry_required;
+            turn.pump_count += u8::from(pump);
+            let text = std::mem::take(&mut turn.text);
+            let message = if retry_required {
+                "Continue by calling the requested workspace tool."
+            } else {
+                "Continue the unfinished response from where you stopped."
+            };
+            let messages = vec![NormalizedMessage::new("user", message)];
+            self.extend_history(vec![NormalizedMessage::new("assistant", text)]);
+            self.post_prompt("", &messages, self.conversation_id.is_none())
+                .await?;
+            self.extend_history(messages);
+            return Ok(());
+        }
+        if required {
+            return Err(actor_error(
+                "Today completed without calling the required tool",
+            ));
+        }
+        let turn = self.turn.take().expect("running turn");
+        let previous_batch = std::mem::take(&mut self.batch_history);
+        self.extend_history(previous_batch);
+        if !turn.text.is_empty() {
+            self.extend_history(vec![NormalizedMessage::new("assistant", turn.text)]);
+        }
+        self.backfill_deadline = None;
+        self.state = ActorState::CompletedIdle;
+        self.idle_deadline = after(self.config.session_idle_ttl_ms);
+        let recovery = turn.recovery.borrow().clone();
+        let _ = turn
+            .events
+            .send(ActorTurnEvent::Completed { usage, recovery });
+        Ok(())
+    }
+
+    fn is_running(&self) -> bool {
+        matches!(
+            self.state,
+            ActorState::Streaming | ActorState::CoalescingTools
+        )
+    }
+
+    fn matches_scope(&self, scope: &EventScope) -> bool {
+        self.matches_cloud_scope(scope)
+            && scope.matches_client_message(&self.cursor.client_message_id)
+    }
+
+    fn matches_cloud_scope(&self, scope: &EventScope) -> bool {
+        !conflicts(&self.conversation_id, &scope.conversation_id)
+            && !conflicts(&self.cursor.run_id, &scope.run_id)
+    }
+
+    fn observe_scope(&mut self, scope: &EventScope) {
+        if self.conversation_id.is_none() {
+            self.conversation_id = scope.conversation_id.clone();
+        }
+        if self.cursor.run_id.is_none() {
+            self.cursor.run_id = scope.run_id.clone();
+        }
+    }
+
+    fn set_recovery(&self, mode: RecoveryMode) {
+        if let Some(turn) = &self.turn
+            && (mode == RecoveryMode::Rebuilt || turn.recovery.borrow().mode == RecoveryMode::None)
+        {
+            turn.recovery.send_replace(RecoveryMeta { mode });
+        }
+    }
+
+    fn fail(&mut self, message: &str) {
+        self.state = ActorState::Failed;
+        if let Some(turn) = self.turn.take() {
+            let recovery = turn.recovery.borrow().clone();
+            let _ = turn.events.send(ActorTurnEvent::Error {
+                message: redact_text(message),
+                recovery,
+            });
+        }
+    }
+
+    fn fresh_messages(&self, mut messages: Vec<NormalizedMessage>) -> Vec<NormalizedMessage> {
+        if messages.len() < 2 {
+            return messages;
+        }
+        let same = |a: &NormalizedMessage, b: &NormalizedMessage| {
+            a.role == b.role && a.content == b.content
+        };
+        let overlap = (1..=self.history.len().min(messages.len()))
+            .rev()
+            .find(|&len| {
+                self.history[self.history.len() - len..]
+                    .iter()
+                    .zip(&messages)
+                    .all(|(a, b)| same(a, b))
+            })
+            .unwrap_or_default();
+        messages.drain(..overlap);
+        messages
+    }
+
+    fn extend_history(&mut self, messages: Vec<NormalizedMessage>) {
+        self.history.extend(messages.into_iter().map(|mut message| {
+            if message.content.len() > HISTORY_BYTES / 2 {
+                message.content = truncate_tool_result(&message.content, HISTORY_BYTES / 2);
+            }
+            message
+        }));
+        let mut bytes = 0usize;
+        let keep = self
+            .history
+            .iter()
+            .rev()
+            .take_while(|message| {
+                bytes = bytes.saturating_add(message.content.len() + message.role.len() + 4);
+                bytes <= HISTORY_BYTES
+            })
+            .count();
+        self.history.drain(..self.history.len() - keep);
+    }
+
+    fn register_response(&self, response_id: &str, session_key: Option<String>) {
+        self.update_routes(|routes, actor| {
+            routes.responses.insert(response_id.into(), actor.clone());
+            if let Some(key) = session_key {
+                routes.sessions.entry(key).or_insert(actor);
+            }
+        });
+    }
+
+    fn register_calls(&self, calls: &[ToolCallItem]) {
+        self.update_routes(|routes, actor| {
+            for call in calls {
+                routes.calls.insert(call.call_id.clone(), actor.clone());
+            }
+        });
+    }
+
+    fn remove_call_routes(&self, calls: &[PendingCall]) {
+        self.update_routes(|routes, _| {
+            for call in calls {
+                routes.calls.remove(&call.call.call_id);
+            }
+        });
+    }
+
+    fn update_routes(&self, change: impl FnOnce(&mut Routes, ActorHandle)) {
+        if let Some(manager) = self.manager.upgrade() {
+            let mut routes = manager.routes.lock().unwrap();
+            if let Some(actor) = routes.actors.get(&self.id).cloned() {
+                change(&mut routes, actor);
+            }
+        }
+    }
+}
+
+impl Drop for TodaySessionActor {
+    fn drop(&mut self) {
+        self.ws.take();
+        self.binding.take();
+        self.update_routes(|routes, _| {
+            routes.calls.retain(|_, actor| actor.id != self.id);
+            routes.responses.retain(|_, actor| actor.id != self.id);
+            routes.sessions.retain(|_, actor| actor.id != self.id);
+            routes.actors.remove(&self.id);
+        });
+    }
+}
+
+fn append_update(
+    current: &mut String,
+    snapshot: Option<String>,
+    delta: Option<String>,
+) -> Option<String> {
+    if let Some(snapshot) = snapshot {
+        let suffix = snapshot.strip_prefix(current.as_str())?;
+        if suffix.is_empty() {
+            return None;
+        }
+        let suffix = suffix.to_owned();
+        *current = snapshot;
+        Some(suffix)
+    } else {
+        let delta = delta.filter(|delta| !delta.is_empty())?;
+        current.push_str(&delta);
+        Some(delta)
+    }
+}
+
+fn conflicts(a: &Option<String>, b: &Option<String>) -> bool {
+    a.as_ref().zip(b.as_ref()).is_some_and(|(a, b)| a != b)
+}
+
+async fn next_ws(ws: &mut Option<TodayWsClient>) -> Option<WsEvent> {
+    if let Some(ws) = ws {
+        ws.next_event().await
+    } else {
+        pending().await
+    }
+}
+
+async fn wait_for(at: Option<Instant>) {
+    if let Some(at) = at {
+        sleep_until(at).await
+    } else {
+        pending().await
+    }
+}
+
+fn after(ms: u64) -> Instant {
+    Instant::now() + Duration::from_millis(ms)
+}
+
+fn actor_error(message: &str) -> TodayHttpError {
+    TodayHttpError::new(HttpErrorKind::Unavailable, message)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_actor() -> (
+        SessionManager,
+        TodaySessionActor,
+        mpsc::UnboundedReceiver<ActorTurnEvent>,
+        tempfile::TempDir,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let config = GatewayConfig {
+            data_dir: dir.path().to_path_buf(),
+            ..GatewayConfig::default()
+        };
+        let manager = SessionManager::open(config, StorageMode::Plain).unwrap();
+        let mut actor =
+            TodaySessionActor::new("test-actor".into(), Arc::downgrade(&manager.0), &manager.0);
+        let (events, rx) = mpsc::unbounded_channel();
+        let (recovery, _) = watch::channel(RecoveryMeta::default());
+        actor.turn = Some(ActiveTurn {
+            events,
+            recovery,
+            deadline: after(60_000),
+            text: String::new(),
+            required_retry: false,
+            pump_count: 0,
+            backfill_reconnects: 0,
+        });
+        actor.mapper = Some(ToolMapper::new(&[], &ToolChoiceSpec::Auto, false).unwrap());
+        actor.cursor = RunCursor {
+            client_message_id: "cmid-1".into(),
+            run_id: Some("run-1".into()),
+            ..RunCursor::default()
+        };
+        actor.state = ActorState::Streaming;
+        (manager, actor, rx, dir)
+    }
+
+    fn done_update(message_id: &str, text: Option<&str>, reasoning: Option<&str>) -> MessageUpdate {
+        MessageUpdate {
+            message_id: Some(message_id.to_owned()),
+            scope: EventScope {
+                run_id: Some("run-1".into()),
+                client_message_id: Some("cmid-1".into()),
+                ..EventScope::default()
+            },
+            text: text.map(str::to_owned),
+            reasoning: reasoning.map(str::to_owned),
+            is_done: true,
+            usage: Some(TokenUsage {
+                input_tokens: 2,
+                output_tokens: 3,
+                total_tokens: 5,
+                ..TokenUsage::default()
+            }),
+            ..MessageUpdate::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn is_done_message_converges_only_when_streaming_with_non_empty_text() {
+        let (_manager, mut actor, mut rx, _dir) = test_actor();
+
+        actor
+            .handle_ws(WsEvent::Message(done_update(
+                "msg-1",
+                None,
+                Some("only thinking"),
+            )))
+            .await
+            .unwrap();
+        assert_eq!(actor.state, ActorState::Streaming);
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            ActorTurnEvent::ReasoningDelta(text) if text == "only thinking"
+        ));
+        assert!(rx.try_recv().is_err());
+
+        actor
+            .handle_ws(WsEvent::Message(done_update("msg-2", Some("   "), None)))
+            .await
+            .unwrap();
+        assert_eq!(actor.state, ActorState::Streaming);
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            ActorTurnEvent::TextDelta(text) if text == "   "
+        ));
+        assert!(rx.try_recv().is_err());
+
+        actor
+            .handle_ws(WsEvent::Message(done_update(
+                "msg-3",
+                Some("final answer"),
+                None,
+            )))
+            .await
+            .unwrap();
+        assert_eq!(actor.state, ActorState::CompletedIdle);
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            ActorTurnEvent::TextDelta(text) if text == "final answer"
+        ));
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            ActorTurnEvent::Completed { usage, .. } if usage.total_tokens == 5
+        ));
+    }
+
+    #[tokio::test]
+    async fn is_done_message_does_not_trigger_rebuild_while_waiting_for_tools() {
+        let (_manager, mut actor, _rx, _dir) = test_actor();
+        actor.state = ActorState::CoalescingTools;
+        actor
+            .handle_ws(WsEvent::Message(done_update(
+                "msg-1",
+                Some("partial"),
+                None,
+            )))
+            .await
+            .unwrap();
+        assert_eq!(actor.state, ActorState::CoalescingTools);
+        assert!(!actor.batch_needs_rebuild);
+
+        actor.state = ActorState::SuspendedWaitingTools;
+        actor
+            .handle_ws(WsEvent::Message(done_update(
+                "msg-2",
+                Some("partial"),
+                None,
+            )))
+            .await
+            .unwrap();
+        assert_eq!(actor.state, ActorState::SuspendedWaitingTools);
+    }
+}

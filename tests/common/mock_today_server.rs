@@ -1,0 +1,775 @@
+use std::{
+    collections::{HashMap, HashSet},
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+use axum::{
+    Json, Router,
+    extract::{
+        DefaultBodyLimit, Multipart, Path, Query, State, WebSocketUpgrade,
+        ws::{Message, WebSocket},
+    },
+    http::{HeaderMap, StatusCode, header},
+    response::{IntoResponse, Response},
+    routing::{get, post, put},
+};
+use chrono::Utc;
+use serde_json::{Value, json};
+use today_codex_gateway::{
+    config::GatewayConfig,
+    security::secret_store::StorageMode,
+    today::{
+        auth::{JwtCredential, parse_session_cookie_input},
+        session_actor::SessionManager,
+    },
+};
+use tokio::{net::TcpListener, sync::mpsc, task::JoinHandle};
+
+pub const PATCH: &str =
+    "*** Begin Patch\n*** Update File: example.txt\n@@\n-old\n+新\n*** End Patch\n";
+
+#[derive(Clone, Copy, Default)]
+pub enum Scenario {
+    #[default]
+    Simple,
+    ToolLoop,
+    ChatToolLoop,
+    StreamingDisconnect,
+    SuspendedDisconnect,
+    ResultRejected,
+    Probe,
+    Dsml,
+    Pump,
+    Required,
+    Failed,
+}
+
+#[derive(Clone, Default)]
+pub struct Faults {
+    pub scenario: Scenario,
+    pub message_delay_ms: u64,
+    pub exchange_delay_ms: Option<u64>,
+    pub max_message_bytes: Option<usize>,
+    pub rate_limited_account: Option<String>,
+    pub rate_limited_message_account: Option<String>,
+    pub expired_account: Option<String>,
+    pub pricing_override: Option<Value>,
+}
+
+#[derive(Clone)]
+pub struct MessageAudit {
+    pub account_id: String,
+    pub device_id: String,
+    pub payload: Value,
+    pub version: u8,
+    pub observed_model: Option<String>,
+}
+
+#[derive(Clone, Default)]
+pub struct Audit {
+    pub exchanges: HashMap<String, usize>,
+    pub registrations: Vec<Value>,
+    pub model_log: Vec<String>,
+    pub tool_catalogs: HashMap<String, Vec<Value>>,
+    pub uploads: Vec<(String, String)>,
+    pub requests: Vec<MessageAudit>,
+    pub envelopes_rejected_413: usize,
+    pub history_reads: usize,
+    pub ws_opened: usize,
+    pub ws_closed: usize,
+    pub heartbeats: usize,
+    pub progress: Vec<String>,
+    pub acknowledgements: Vec<String>,
+    pub received: Vec<String>,
+    pub results: Vec<Value>,
+    pub uploaded_before_rebuilt: bool,
+}
+
+struct Run {
+    conversation_id: String,
+    client_message_id: String,
+    run_id: String,
+    group: usize,
+    pending: HashSet<String>,
+}
+
+impl Run {
+    fn scope(&self) -> Value {
+        json!({
+            "conversationId": self.conversation_id,
+            "clientMessageId": self.client_message_id,
+            "runId": self.run_id,
+        })
+    }
+
+    fn message(&self, text: &str, reasoning: &str) -> Value {
+        let mut scope = self.scope();
+        scope["message"] = json!({
+            "id": format!("message-{}", self.run_id),
+            "role": "assistant",
+            "body": {"parts": [
+                {"type": "reasoning", "text": reasoning},
+                {"type": "text", "text": text},
+                {"type": "tool_card", "text": "cloud-only-card"}
+            ]}
+        });
+        scope
+    }
+}
+
+enum ServerFrame {
+    Json(Value),
+    Close,
+}
+
+#[derive(Default)]
+struct ServerData {
+    audit: Audit,
+    models: HashMap<String, String>,
+    devices: HashMap<String, String>,
+    tickets: HashMap<String, String>,
+    connected: HashMap<String, mpsc::UnboundedSender<ServerFrame>>,
+    runs: HashMap<String, Run>,
+    histories: HashMap<String, Vec<Value>>,
+    serial: usize,
+}
+
+impl ServerData {
+    fn next(&mut self, kind: &str) -> String {
+        self.serial += 1;
+        format!("{kind}-{}", self.serial)
+    }
+
+    fn send(&self, device: &str, frame: ServerFrame) {
+        if let Some(sender) = self.connected.get(device) {
+            let _ = sender.send(frame);
+        }
+    }
+
+    fn event(&self, device: &str, kind: &str, payload: Value) {
+        self.send(
+            device,
+            ServerFrame::Json(json!({
+                "type": "event.push", "event": {"type": kind, "payload": payload},
+            })),
+        );
+    }
+}
+
+#[derive(Clone)]
+struct MockState {
+    data: Arc<Mutex<ServerData>>,
+    faults: Faults,
+}
+
+pub struct MockToday {
+    state: MockState,
+    address: std::net::SocketAddr,
+    server: JoinHandle<()>,
+}
+
+impl MockToday {
+    pub async fn start(faults: Faults) -> Self {
+        let state = MockState {
+            data: Arc::default(),
+            faults,
+        };
+        let app = Router::new()
+            .route("/api/auth/phone-number/send-otp", post(send_otp))
+            .route("/api/auth/phone-number/verify", post(verify_otp))
+            .route("/api/token", post(exchange))
+            .route("/registry/devices", post(register))
+            .route("/registry/devices/{device}/tools", put(tools))
+            .route("/ws-ticket", post(ticket))
+            .route("/ws", get(websocket))
+            .route("/v1/messages", post(message_v1))
+            .route("/v3/messages", post(message_v3))
+            .route("/v1/files", post(upload))
+            .route("/v1/conversations/messages", get(history))
+            .route("/v1/pricing/model-option", put(model))
+            .route("/v1/pricing/status", get(pricing))
+            .route("/v1/pricing/resets", get(resets))
+            .layer(DefaultBodyLimit::max(4 * 1024 * 1024))
+            .with_state(state.clone());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        Self {
+            state,
+            address,
+            server,
+        }
+    }
+
+    pub fn config(&self, dir: &std::path::Path) -> GatewayConfig {
+        let http = format!("http://{}", self.address);
+        GatewayConfig {
+            auth_base_url: http.clone(),
+            api_base_url: http,
+            ws_base_url: format!("ws://{}", self.address),
+            data_dir: dir.into(),
+            coalesce_window_ms: 60,
+            coalesce_max_ms: 150,
+            heartbeat_interval_ms: 30,
+            progress_interval_ms: 35,
+            turn_timeout_ms: 4_000,
+            ws_connect_timeout_ms: 1_000,
+            ..GatewayConfig::default()
+        }
+    }
+
+    pub fn manager(&self, config: &GatewayConfig) -> SessionManager {
+        SessionManager::open(config.clone(), StorageMode::Plain).unwrap()
+    }
+
+    pub fn audit(&self) -> Audit {
+        self.state.data.lock().unwrap().audit.clone()
+    }
+
+    pub fn add_account(manager: &SessionManager, account: &str, lifetime_secs: i64) {
+        manager
+            .accounts()
+            .upsert_account(
+                account,
+                parse_session_cookie_input(account).unwrap(),
+                Some(JwtCredential {
+                    token: format!("seed-{account}"),
+                    expires_at: Utc::now() + chrono::TimeDelta::seconds(lifetime_secs),
+                }),
+            )
+            .unwrap();
+    }
+}
+
+impl Drop for MockToday {
+    fn drop(&mut self) {
+        self.server.abort();
+    }
+}
+
+async fn send_otp(Json(payload): Json<Value>) -> StatusCode {
+    if payload["phoneNumber"].as_str().is_some() {
+        StatusCode::NO_CONTENT
+    } else {
+        StatusCode::BAD_REQUEST
+    }
+}
+
+async fn verify_otp(Json(payload): Json<Value>) -> Response {
+    if payload["code"] != "123456" {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let mut response = (
+        StatusCode::FOUND,
+        [(header::LOCATION, "/unhandled-login-redirect")],
+    )
+        .into_response();
+    let session = [
+        "__Secure-better-auth.session_token",
+        "otp-session; Path=/; Secure; HttpOnly",
+    ]
+    .join("=");
+    let token = ["token", "otp-token; Path=/"].join("=");
+    for cookie in [session, token] {
+        response
+            .headers_mut()
+            .append(header::SET_COOKIE, cookie.parse().unwrap());
+    }
+    response
+}
+
+async fn exchange(
+    State(state): State<MockState>,
+    headers: HeaderMap,
+    Json(payload): Json<Value>,
+) -> Response {
+    if payload != json!({"audience": "https://api.todayai.cn", "expiresIn": 3600}) {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    let account = headers
+        .get(header::COOKIE)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split_once('='))
+        .map(|(_, account)| account)
+        .unwrap_or_default()
+        .to_owned();
+    *state
+        .data
+        .lock()
+        .unwrap()
+        .audit
+        .exchanges
+        .entry(account.clone())
+        .or_default() += 1;
+    tokio::time::sleep(Duration::from_millis(
+        state.faults.exchange_delay_ms.unwrap_or(75),
+    ))
+    .await;
+    if state.faults.rate_limited_account.as_ref() == Some(&account) {
+        return (StatusCode::TOO_MANY_REQUESTS, [("retry-after", "20")]).into_response();
+    }
+    if state.faults.expired_account.as_ref() == Some(&account) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    if account.is_empty() {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    Json(json!({"token": format!("fresh-{account}"), "expiresAt": Utc::now().timestamp() + 3600}))
+        .into_response()
+}
+
+fn account(headers: &HeaderMap) -> &str {
+    headers
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.strip_prefix("Bearer "))
+        .and_then(|value| {
+            value
+                .strip_prefix("seed-")
+                .or_else(|| value.strip_prefix("fresh-"))
+        })
+        .unwrap_or_default()
+}
+
+fn device(headers: &HeaderMap) -> &str {
+    headers
+        .get("x-device-id")
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default()
+}
+
+async fn register(
+    State(state): State<MockState>,
+    headers: HeaderMap,
+    Json(payload): Json<Value>,
+) -> Response {
+    if account(&headers).is_empty()
+        || ["clientType", "clientPlatform", "platform", "version"]
+            .iter()
+            .zip(["linux-connector", "linux", "linux", "2.0.0"])
+            .any(|(key, value)| payload[*key] != value)
+        || payload["notificationEnabled"] != false
+        || headers
+            .get("x-client-platform")
+            .is_none_or(|value| value != "web")
+    {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    let Some(machine) = payload["clientMachineId"].as_str() else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    let mut data = state.data.lock().unwrap();
+    let machine = format!("{}:{machine}", account(&headers));
+    let id = if let Some(id) = data.devices.get(&machine) {
+        id.clone()
+    } else {
+        let id = data.next("device");
+        data.devices.insert(machine, id.clone());
+        id
+    };
+    data.audit.registrations.push(payload);
+    Json(json!({"device": {"id": id}})).into_response()
+}
+
+async fn tools(
+    State(state): State<MockState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    Json(payload): Json<Value>,
+) -> StatusCode {
+    let mut data = state.data.lock().unwrap();
+    if id != device(&headers)
+        || !data.connected.contains_key(&id)
+        || !payload["connectorSnapshot"]["connectors"].is_array()
+    {
+        return StatusCode::CONFLICT;
+    }
+    data.audit
+        .tool_catalogs
+        .entry(id)
+        .or_default()
+        .push(payload);
+    StatusCode::NO_CONTENT
+}
+
+async fn ticket(
+    State(state): State<MockState>,
+    headers: HeaderMap,
+    Json(payload): Json<Value>,
+) -> Response {
+    let device = device(&headers);
+    if device.is_empty() || payload["deviceId"] != device || account(&headers).is_empty() {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    let mut data = state.data.lock().unwrap();
+    let ticket = data.next("ticket");
+    data.tickets.insert(ticket.clone(), device.into());
+    (
+        [("x-websocket-url", "/ws")],
+        Json(json!({"ticket": ticket})),
+    )
+        .into_response()
+}
+
+async fn model(
+    State(state): State<MockState>,
+    headers: HeaderMap,
+    Json(payload): Json<Value>,
+) -> StatusCode {
+    let Some(option) = payload["optionId"].as_str() else {
+        return StatusCode::BAD_REQUEST;
+    };
+    let account = account(&headers).to_owned();
+    let mut data = state.data.lock().unwrap();
+    data.audit.model_log.push(format!("PUT {account} {option}"));
+    data.models.insert(account, option.into());
+    StatusCode::NO_CONTENT
+}
+
+async fn pricing(State(state): State<MockState>, headers: HeaderMap) -> Json<Value> {
+    if let Some(override_json) = &state.faults.pricing_override {
+        return Json(override_json.clone());
+    }
+    let account = account(&headers);
+    let data = state.data.lock().unwrap();
+    let progress = if account == "low-usage" { 0.1 } else { 0.75 };
+    Json(json!({
+        "plan": {"name": "mock"},
+        "usage": {"progress": progress},
+        "resetAt": (account != "reset-fallback").then_some("2030-01-01T00:00:00Z"),
+        "availableModels": ["model.glm-5.3", "model.deepseek-v4.1-flash", {"optionId": "model.dynamic-test"}, "model.dynamic-test"],
+        "activeModelId": data.models.get(account),
+    }))
+}
+
+async fn resets() -> Json<Value> {
+    Json(json!({"resets": ["2030-01-01T00:00:00Z"]}))
+}
+
+async fn upload(State(state): State<MockState>, mut multipart: Multipart) -> Response {
+    while let Ok(Some(field)) = multipart.next_field().await {
+        if field.name() == Some("file") {
+            let name = field.file_name().unwrap_or_default().to_owned();
+            let content = field.text().await.unwrap();
+            let mut data = state.data.lock().unwrap();
+            let id = data.next("file");
+            data.audit.uploads.push((name, content));
+            return Json(json!({"uploadedFile": {"fileRef": id}})).into_response();
+        }
+    }
+    StatusCode::BAD_REQUEST.into_response()
+}
+
+async fn history(
+    State(state): State<MockState>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Json<Value> {
+    let mut data = state.data.lock().unwrap();
+    data.audit.history_reads += 1;
+    Json(json!({"messages": query.get("conversationId").and_then(|id| data.histories.get(id))}))
+}
+
+async fn message_v1(
+    State(state): State<MockState>,
+    headers: HeaderMap,
+    Json(payload): Json<Value>,
+) -> Response {
+    post_message(state, headers, payload, 1).await
+}
+
+async fn message_v3(
+    State(state): State<MockState>,
+    headers: HeaderMap,
+    Json(payload): Json<Value>,
+) -> Response {
+    post_message(state, headers, payload, 3).await
+}
+
+async fn post_message(
+    state: MockState,
+    headers: HeaderMap,
+    payload: Value,
+    version: u8,
+) -> Response {
+    let device = device(&headers).to_owned();
+    let account = account(&headers).to_owned();
+    if state.faults.rate_limited_message_account.as_ref() == Some(&account) {
+        return (StatusCode::TOO_MANY_REQUESTS, [("retry-after", "20")]).into_response();
+    }
+    let text_bytes = payload["body"]["parts"]
+        .as_array()
+        .map(|parts| {
+            parts
+                .iter()
+                .filter_map(|part| part["text"].as_str())
+                .map(str::len)
+                .sum::<usize>()
+        })
+        .unwrap_or_default();
+    {
+        let mut data = state.data.lock().unwrap();
+        if state
+            .faults
+            .max_message_bytes
+            .is_some_and(|max| text_bytes > max)
+        {
+            data.audit.envelopes_rejected_413 += 1;
+            return StatusCode::PAYLOAD_TOO_LARGE.into_response();
+        }
+        let model = data.models.get(&account).cloned().unwrap_or_default();
+        data.audit
+            .model_log
+            .push(format!("POST start {account} {model}"));
+    }
+    if state.faults.message_delay_ms > 0 {
+        tokio::time::sleep(Duration::from_millis(state.faults.message_delay_ms)).await;
+    }
+    let mut data = state.data.lock().unwrap();
+    let observed_model = data.models.get(&account).cloned();
+    data.audit.model_log.push(format!(
+        "POST end {account} {}",
+        observed_model.as_deref().unwrap_or_default()
+    ));
+    let starts_new = payload["target"]["type"] == "new_task";
+    let conversation_id = if starts_new {
+        data.next("conversation")
+    } else {
+        let Some(id) = payload["conversationId"].as_str() else {
+            return StatusCode::BAD_REQUEST.into_response();
+        };
+        id.to_owned()
+    };
+    let Some(client_message_id) = payload["clientMessageId"].as_str() else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    let run_id = data.next("run");
+    let mut run = Run {
+        conversation_id: conversation_id.clone(),
+        client_message_id: client_message_id.into(),
+        run_id: run_id.clone(),
+        group: 0,
+        pending: HashSet::new(),
+    };
+    data.audit.requests.push(MessageAudit {
+        account_id: account,
+        device_id: device.clone(),
+        payload,
+        version,
+        observed_model,
+    });
+    let first = data.audit.requests.len() == 1;
+    match state.faults.scenario {
+        Scenario::ToolLoop | Scenario::SuspendedDisconnect | Scenario::ChatToolLoop if first => {
+            data.event(
+                &device,
+                "chat.message_ready.v2",
+                run.message("", "Thinking"),
+            );
+            data.event(&device, "chat.presentation.updated.v1", run.scope());
+            data.event(
+                &device,
+                "chat.message_updated.v2",
+                run.message("Starting. ", "Thinking through it."),
+            );
+            data.event(
+                &device,
+                "chat.message_updated.v2",
+                run.message("Starting. ", "Thinking through it."),
+            );
+            let capabilities: &[&str] = if matches!(state.faults.scenario, Scenario::ChatToolLoop) {
+                &["codex__exec_command"]
+            } else {
+                &["codex__exec_command", "codex__apply_patch"]
+            };
+            send_group(&data, &device, &mut run, capabilities);
+            if matches!(state.faults.scenario, Scenario::SuspendedDisconnect)
+                && let Some(sender) = data.connected.get(&device).cloned()
+            {
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(220)).await;
+                    let _ = sender.send(ServerFrame::Close);
+                });
+            }
+        }
+        Scenario::StreamingDisconnect if first => {
+            data.event(
+                &device,
+                "chat.message_ready.v2",
+                run.message("Partial ", "Thinking"),
+            );
+            let mut recovered = run.message("Partial answer recovered.", "Thinking finished");
+            recovered["runStatus"] = json!("completed");
+            recovered["usage"] = json!({"inputTokens": 4, "outputTokens": 7});
+            data.histories.insert(conversation_id.clone(), vec![
+                json!({"id": "other-message", "role": "assistant", "text": "LEAK_FROM_OTHER_RUN", "clientMessageId": "other", "runStatus": "completed"}),
+                recovered,
+            ]);
+            data.send(&device, ServerFrame::Close);
+        }
+        Scenario::Probe => send_group(&data, &device, &mut run, &["codex__probe_echo"]),
+        Scenario::ResultRejected if first => {
+            send_group(&data, &device, &mut run, &["codex__exec_command"]);
+        }
+        Scenario::SuspendedDisconnect | Scenario::ResultRejected => {
+            data.audit.uploaded_before_rebuilt = !data.audit.uploads.is_empty();
+            finish(&data, &device, &run, "Rebuilt answer.");
+        }
+        Scenario::Dsml if first => finish(
+            &data,
+            &device,
+            &run,
+            "<｜DSML｜invoke name=\"codex__apply_patch\"><｜DSML｜parameter name=\"input\" string=\"true\">patch\nfrom DSML</｜DSML｜parameter></｜DSML｜invoke>",
+        ),
+        Scenario::Pump => finish(&data, &device, &run, "Work continues [continue]"),
+        Scenario::Required if !first => {
+            send_group(&data, &device, &mut run, &["codex__exec_command"])
+        }
+        Scenario::Failed => {
+            let mut scope = run.scope();
+            scope["error"] = json!({"message": "raw-private-error-fixture"});
+            data.event(&device, "chat.run_failed.v2", scope);
+        }
+        _ => finish(&data, &device, &run, "Done."),
+    }
+    data.runs.insert(device, run);
+    Json(json!({"conversationId": conversation_id, "runId": run_id})).into_response()
+}
+
+fn finish(data: &ServerData, device: &str, run: &Run, text: &str) {
+    data.event(device, "chat.message_updated.v2", run.message(text, ""));
+    let mut scope = run.scope();
+    scope["usage"] = json!({"inputTokens": 3, "outputTokens": 4, "totalTokens": 7});
+    data.event(device, "chat.run_completed.v2", scope);
+}
+
+fn send_group(data: &ServerData, device: &str, run: &mut Run, capabilities: &[&str]) {
+    run.group += 1;
+    for (index, capability) in capabilities.iter().enumerate() {
+        let id = format!("{}-{}-{index}", run.run_id, run.group);
+        let args = match *capability {
+            "codex__apply_patch" => json!({"input": PATCH}),
+            "codex__probe_echo" => json!({"input": "today-probe-ok"}),
+            _ => json!({"command": ["echo", "test"]}),
+        };
+        run.pending.insert(id.clone());
+        let mut frame = run.scope();
+        frame["type"] = json!("invocation.request");
+        frame["id"] = json!(format!("origin-{id}"));
+        frame["seq"] = json!(run.group * 10 + index);
+        frame["invocationId"] = json!(id);
+        frame["capabilityId"] = json!(capability);
+        frame["args"] = args;
+        data.send(device, ServerFrame::Json(frame));
+    }
+}
+
+async fn websocket(
+    State(state): State<MockState>,
+    Query(query): Query<HashMap<String, String>>,
+    upgrade: WebSocketUpgrade,
+) -> Response {
+    let device = query
+        .get("ticket")
+        .and_then(|ticket| state.data.lock().unwrap().tickets.remove(ticket));
+    let Some(device) = device else {
+        return StatusCode::UNAUTHORIZED.into_response();
+    };
+    upgrade
+        .on_upgrade(move |socket| ws_loop(socket, state, device))
+        .into_response()
+}
+
+async fn ws_loop(mut socket: WebSocket, state: MockState, device: String) {
+    let Some(Ok(Message::Text(hello))) = socket.recv().await else {
+        return;
+    };
+    let frame: Value = serde_json::from_str(&hello).unwrap();
+    if frame["type"] != "device.hello" || frame["deviceId"] != device {
+        return;
+    }
+    let (send, mut frames) = mpsc::unbounded_channel();
+    {
+        let mut data = state.data.lock().unwrap();
+        data.audit.ws_opened += 1;
+        data.connected.insert(device.clone(), send.clone());
+    }
+    let _ = socket
+        .send(Message::Text(
+            json!({"type": "cloud.hello_ack"}).to_string().into(),
+        ))
+        .await;
+    loop {
+        tokio::select! {
+            frame = frames.recv() => match frame {
+                Some(ServerFrame::Json(value)) => {
+                    if socket.send(Message::Text(value.to_string().into())).await.is_err() { break; }
+                }
+                Some(ServerFrame::Close) => {
+                    let _ = socket.send(Message::Close(None)).await;
+                    break;
+                }
+                None => break,
+            },
+            frame = socket.recv() => match frame {
+                Some(Ok(Message::Text(text))) => {
+                    let frame: Value = serde_json::from_str(&text).unwrap();
+                    handle_client_frame(&state, &device, frame);
+                }
+                Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
+                _ => {}
+            }
+        }
+    }
+    let mut data = state.data.lock().unwrap();
+    data.audit.ws_closed += 1;
+    if data
+        .connected
+        .get(&device)
+        .is_some_and(|current| current.same_channel(&send))
+    {
+        data.connected.remove(&device);
+    }
+}
+
+fn handle_client_frame(state: &MockState, device: &str, frame: Value) {
+    let mut data = state.data.lock().unwrap();
+    let id = frame["invocationId"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned();
+    match frame["type"].as_str() {
+        Some("device.heartbeat") => data.audit.heartbeats += 1,
+        Some("invocation.progress") => data.audit.progress.push(id),
+        Some("invocation.ack") => data.audit.acknowledgements.push(id),
+        Some("client.received") => data
+            .audit
+            .received
+            .push(frame["originId"].as_str().unwrap_or_default().to_owned()),
+        Some("invocation.result") => {
+            data.audit.results.push(frame);
+            if let Some(mut run) = data.runs.remove(device) {
+                if run.pending.remove(&id) && run.pending.is_empty() {
+                    match state.faults.scenario {
+                        Scenario::ToolLoop if run.group < 5 => {
+                            send_group(&data, device, &mut run, &["codex__exec_command"]);
+                        }
+                        Scenario::ToolLoop => {
+                            finish(&data, device, &run, "Starting. Complete after 5 rounds.")
+                        }
+                        Scenario::ChatToolLoop => finish(&data, device, &run, "Starting. Done."),
+                        Scenario::Probe => finish(&data, device, &run, "today-probe-ok"),
+                        Scenario::ResultRejected => {
+                            let mut rejected = run.scope();
+                            rejected["error"] = json!({"message": "invocation result rejected"});
+                            data.event(device, "chat.run_failed.v2", rejected);
+                        }
+                        _ => finish(&data, device, &run, "Done."),
+                    }
+                }
+                data.runs.insert(device.into(), run);
+            }
+        }
+        _ => {}
+    }
+}

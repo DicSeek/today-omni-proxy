@@ -1,0 +1,986 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="today-ui-token" content="__TODAY_UI_CSRF_TOKEN__">
+  <title>Today AI 本地网关 · 管理台</title>
+  <style>
+    :root {
+      --bg: #f5f7fb;
+      --surface: #ffffff;
+      --surface-muted: #f0f3f9;
+      --border: #e2e8f0;
+      --text: #0f172a;
+      --text-muted: #475569;
+      --accent: #2563eb;
+      --accent-hover: #1d4ed8;
+      --ok: #16a34a;
+      --ok-bg: #dcfce7;
+      --warn: #d97706;
+      --warn-bg: #fef3c7;
+      --err: #dc2626;
+      --err-bg: #fee2e2;
+      --shadow: 0 1px 3px rgba(15, 23, 42, 0.06), 0 4px 16px rgba(15, 23, 42, 0.04);
+      --radius: 12px;
+      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #0b1120;
+        --surface: #111827;
+        --surface-muted: #1e293b;
+        --border: #263244;
+        --text: #f1f5f9;
+        --text-muted: #94a3b8;
+        --accent: #3b82f6;
+        --accent-hover: #60a5fa;
+        --ok: #22c55e;
+        --ok-bg: rgba(34, 197, 94, 0.16);
+        --warn: #f59e0b;
+        --warn-bg: rgba(245, 158, 11, 0.16);
+        --err: #ef4444;
+        --err-bg: rgba(239, 68, 68, 0.16);
+        --shadow: 0 1px 3px rgba(0, 0, 0, 0.35), 0 6px 20px rgba(0, 0, 0, 0.28);
+      }
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.5;
+      -webkit-font-smoothing: antialiased;
+    }
+    .container {
+      max-width: 1080px;
+      margin: 0 auto;
+      padding: 24px 18px 56px;
+      display: grid;
+      gap: 20px;
+    }
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      box-shadow: var(--shadow);
+      padding: 20px;
+    }
+    .topbar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+    }
+    .status-dot {
+      width: 11px;
+      height: 11px;
+      border-radius: 999px;
+      background: var(--ok);
+      box-shadow: 0 0 0 4px var(--ok-bg);
+      flex-shrink: 0;
+    }
+    .title {
+      font-size: 18px;
+      font-weight: 700;
+      margin: 0;
+    }
+    .subtitle {
+      font-size: 13px;
+      color: var(--text-muted);
+      margin: 2px 0 0;
+    }
+    .stats {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px;
+      align-items: center;
+    }
+    .stat-pill {
+      background: var(--surface-muted);
+      border: 1px solid var(--border);
+      border-radius: 999px;
+      padding: 5px 12px;
+      font-size: 13px;
+      color: var(--text-muted);
+    }
+    .stat-pill strong {
+      color: var(--text);
+      font-weight: 600;
+    }
+    .actions {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+    }
+    button {
+      font: inherit;
+      cursor: pointer;
+      border: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--text);
+      border-radius: 8px;
+      padding: 8px 14px;
+      font-size: 13px;
+      font-weight: 500;
+      transition: background 0.15s, border-color 0.15s, opacity 0.15s;
+    }
+    button:hover:not(:disabled) {
+      background: var(--surface-muted);
+    }
+    button:disabled {
+      opacity: 0.55;
+      cursor: not-allowed;
+    }
+    button.primary {
+      background: var(--accent);
+      border-color: var(--accent);
+      color: #ffffff;
+    }
+    button.primary:hover:not(:disabled) {
+      background: var(--accent-hover);
+      border-color: var(--accent-hover);
+    }
+    button.danger {
+      color: var(--err);
+      border-color: transparent;
+      background: var(--err-bg);
+    }
+    button.danger:hover:not(:disabled) {
+      opacity: 0.88;
+    }
+    .section-head {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      margin-bottom: 16px;
+    }
+    .section-title {
+      font-size: 16px;
+      font-weight: 600;
+      margin: 0;
+    }
+    .grid-2 {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(310px, 1fr));
+      gap: 20px;
+      align-items: start;
+    }
+    .account-list {
+      display: grid;
+      gap: 12px;
+    }
+    .account-card {
+      border: 1px solid var(--border);
+      background: var(--surface-muted);
+      border-radius: 10px;
+      padding: 14px 16px;
+      display: grid;
+      gap: 10px;
+    }
+    .account-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+    .account-name {
+      font-weight: 600;
+      font-size: 15px;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      padding: 2px 8px;
+      border-radius: 999px;
+      font-size: 12px;
+      font-weight: 600;
+    }
+    .badge.ok { background: var(--ok-bg); color: var(--ok); }
+    .badge.warn { background: var(--warn-bg); color: var(--warn); }
+    .badge.err { background: var(--err-bg); color: var(--err); }
+    .badge.neutral { background: var(--surface); color: var(--text-muted); border: 1px solid var(--border); }
+    .meta-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+      gap: 6px 14px;
+      font-size: 12.5px;
+      color: var(--text-muted);
+    }
+    .meta-grid span strong {
+      color: var(--text);
+      font-weight: 500;
+    }
+    .progress-wrap {
+      display: grid;
+      gap: 4px;
+    }
+    .progress-label {
+      display: flex;
+      justify-content: space-between;
+      font-size: 12px;
+      color: var(--text-muted);
+    }
+    .progress-bar {
+      height: 7px;
+      border-radius: 999px;
+      background: var(--border);
+      overflow: hidden;
+    }
+    .progress-fill {
+      height: 100%;
+      background: var(--accent);
+      border-radius: 999px;
+      transition: width 0.25s ease;
+    }
+    .tabs {
+      display: flex;
+      gap: 6px;
+      border-bottom: 1px solid var(--border);
+      padding-bottom: 10px;
+      margin-bottom: 14px;
+      flex-wrap: wrap;
+    }
+    .tab-btn {
+      background: transparent;
+      border: 1px solid transparent;
+      color: var(--text-muted);
+      padding: 6px 12px;
+    }
+    .tab-btn.active {
+      background: var(--surface-muted);
+      border-color: var(--border);
+      color: var(--text);
+    }
+    .form-panel { display: none; gap: 12px; }
+    .form-panel.active { display: grid; }
+    label {
+      display: grid;
+      gap: 5px;
+      font-size: 13px;
+      color: var(--text-muted);
+    }
+    input, select, textarea {
+      font: inherit;
+      color: var(--text);
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 9px 11px;
+      font-size: 13.5px;
+      width: 100%;
+    }
+    textarea {
+      min-height: 76px;
+      resize: vertical;
+      font-family: var(--mono);
+      font-size: 12.5px;
+    }
+    .inline-row {
+      display: flex;
+      gap: 8px;
+      align-items: center;
+      flex-wrap: wrap;
+    }
+    .inline-row > *:first-child { flex: 1; min-width: 140px; }
+    .empty-state {
+      padding: 22px;
+      text-align: center;
+      color: var(--text-muted);
+      border: 1px dashed var(--border);
+      border-radius: 10px;
+      font-size: 13.5px;
+    }
+    .probe-controls {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px;
+      align-items: flex-end;
+    }
+    .probe-controls label { flex: 1; min-width: 170px; }
+    .probe-result {
+      margin-top: 16px;
+      padding: 14px;
+      border-radius: 10px;
+      border: 1px solid var(--border);
+      background: var(--surface-muted);
+      display: grid;
+      gap: 12px;
+    }
+    .stage-list {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+    }
+    .stage-chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 4px 10px;
+      border-radius: 8px;
+      font-size: 12.5px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+    }
+    .code-box {
+      position: relative;
+      background: var(--surface-muted);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 12px 14px;
+      font-family: var(--mono);
+      font-size: 12.5px;
+      white-space: pre-wrap;
+      word-break: break-all;
+      margin: 0;
+    }
+    .code-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-bottom: 6px;
+      font-size: 13px;
+      color: var(--text-muted);
+    }
+    details {
+      font-size: 12.5px;
+      color: var(--text-muted);
+    }
+    details pre {
+      margin: 8px 0 0;
+      padding: 10px;
+      border-radius: 8px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      font-family: var(--mono);
+      white-space: pre-wrap;
+      word-break: break-word;
+      color: var(--text);
+    }
+    .toast {
+      position: fixed;
+      right: 20px;
+      bottom: 20px;
+      background: var(--text);
+      color: var(--surface);
+      padding: 10px 16px;
+      border-radius: 10px;
+      font-size: 13.5px;
+      box-shadow: var(--shadow);
+      opacity: 0;
+      transform: translateY(10px);
+      pointer-events: none;
+      transition: opacity 0.2s, transform 0.2s;
+      z-index: 100;
+      max-width: 380px;
+    }
+    .toast.show {
+      opacity: 1;
+      transform: translateY(0);
+    }
+  </style>
+</head>
+<body>
+  <main class="container">
+    <section class="card topbar">
+      <div class="brand">
+        <span class="status-dot" aria-hidden="true"></span>
+        <div>
+          <h1 class="title">Today AI 本地网关</h1>
+          <p class="subtitle" id="gateway-subtitle">正在读取本地网关状态…</p>
+        </div>
+      </div>
+      <div class="stats">
+        <span class="stat-pill">活跃会话 <strong id="stat-sessions">-</strong></span>
+        <span class="stat-pill">已登录账号 <strong id="stat-accounts">-</strong></span>
+        <span class="stat-pill">本地密钥 <strong id="stat-apikey">-</strong></span>
+      </div>
+      <div class="actions">
+        <button id="btn-refresh-status" type="button">刷新状态</button>
+        <button id="btn-refresh-quota" class="primary" type="button">刷新额度</button>
+      </div>
+    </section>
+
+    <div class="grid-2">
+      <section class="card">
+        <div class="section-head">
+          <h2 class="section-title">账号与额度</h2>
+        </div>
+        <div id="account-list" class="account-list">
+          <div class="empty-state">加载中…</div>
+        </div>
+      </section>
+
+      <section class="card">
+        <div class="section-head">
+          <h2 class="section-title">添加或更新账号</h2>
+        </div>
+        <div class="tabs" role="tablist">
+          <button class="tab-btn active" type="button" data-tab="otp">手机号验证码</button>
+          <button class="tab-btn" type="button" data-tab="cookie">Cookie 导入</button>
+          <button class="tab-btn" type="button" data-tab="desktop">桌面端导入</button>
+        </div>
+
+        <form id="form-otp" class="form-panel active">
+          <label>
+            账号备注（Label）
+            <input name="label" type="text" placeholder="default" value="default">
+          </label>
+          <label>
+            Today 手机号
+            <div class="inline-row">
+              <input name="phone" type="tel" placeholder="+8613800138000" required>
+              <button id="btn-send-otp" type="button">发送验证码</button>
+            </div>
+          </label>
+          <label>
+            短信验证码
+            <input name="code" type="text" placeholder="输入收到的验证码" required>
+          </label>
+          <button type="submit" class="primary">验证并保存账号</button>
+        </form>
+
+        <form id="form-cookie" class="form-panel">
+          <label>
+            账号备注（Label）
+            <input name="label" type="text" placeholder="default" value="default">
+          </label>
+          <label>
+            Cookie 或裸 session_token
+            <textarea name="cookie" placeholder="粘贴完整 Cookie 头或 session_token" required></textarea>
+          </label>
+          <button type="submit" class="primary">导入 Cookie 并保存</button>
+        </form>
+
+        <form id="form-desktop" class="form-panel">
+          <label>
+            账号备注（Label）
+            <input name="label" type="text" placeholder="default" value="default">
+          </label>
+          <label>
+            Today CN 数据目录（可选，留空自动读取当前用户 %APPDATA%\Today CN）
+            <input name="app_data_dir" type="text" placeholder="留空使用默认路径">
+          </label>
+          <button type="submit" class="primary">从桌面端只读导入</button>
+        </form>
+      </section>
+    </div>
+
+    <section class="card">
+      <div class="section-head">
+        <h2 class="section-title">协议探针自检（probe-tools）</h2>
+      </div>
+      <div class="probe-controls">
+        <label>
+          测试账号
+          <select id="probe-account">
+            <option value="">自动选择可用账号</option>
+          </select>
+        </label>
+        <label>
+          测试模型
+          <select id="probe-model">
+            <option value="deepseek-v4.1-flash">deepseek-v4.1-flash</option>
+          </select>
+        </label>
+        <button id="btn-run-probe" class="primary" type="button">运行协议探针</button>
+      </div>
+      <div id="probe-output" hidden class="probe-result"></div>
+    </section>
+
+    <section class="card">
+      <div class="section-head">
+        <h2 class="section-title">Codex 一键接入指南</h2>
+      </div>
+      <div class="grid-2">
+        <div>
+          <div class="code-header">
+            <span>~/.codex/config.toml 配置段</span>
+            <button id="btn-copy-toml" type="button">一键复制</button>
+          </div>
+          <pre id="codex-toml" class="code-box"></pre>
+        </div>
+        <div>
+          <div class="code-header">
+            <span>终端启动命令</span>
+            <button id="btn-copy-cmd" type="button">一键复制</button>
+          </div>
+          <pre id="codex-cmd" class="code-box"></pre>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <div id="toast" class="toast" role="status" aria-live="polite"></div>
+
+  <script>
+    (() => {
+      const csrfToken = document.querySelector('meta[name="today-ui-token"]')?.getAttribute('content') || '';
+      const toastEl = document.getElementById('toast');
+      let toastTimer = null;
+      let otpCooldown = 0;
+      let otpTimer = null;
+
+      function showToast(message) {
+        toastEl.textContent = message;
+        toastEl.classList.add('show');
+        clearTimeout(toastTimer);
+        toastTimer = setTimeout(() => toastEl.classList.remove('show'), 3200);
+      }
+
+      async function apiFetch(path, options = {}) {
+        const method = options.method || 'GET';
+        const headers = new Headers(options.headers || {});
+        if (method !== 'GET' && method !== 'HEAD') {
+          headers.set('X-Today-UI-Token', csrfToken);
+        }
+        if (options.body !== undefined) {
+          headers.set('Content-Type', 'application/json');
+        }
+        const resp = await fetch(path, {
+          method,
+          headers,
+          body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
+          credentials: 'same-origin',
+        });
+        const data = await resp.json().catch(() => ({}));
+        if (!resp.ok) {
+          const msg = data?.error?.message || data?.message || ('请求失败 (' + resp.status + ')');
+          throw new Error(msg);
+        }
+        return data;
+      }
+
+      function formatTime(iso) {
+        if (!iso) return '未知';
+        const d = new Date(iso);
+        if (Number.isNaN(d.getTime())) return iso;
+        return d.toLocaleString('zh-CN', { hour12: false });
+      }
+
+      function statusBadge(status) {
+        const badge = document.createElement('span');
+        badge.className = 'badge ';
+        if (status === 'active') {
+          badge.className += 'ok';
+          badge.textContent = '可用';
+        } else if (status === 'cooldown') {
+          badge.className += 'warn';
+          badge.textContent = '冷却中';
+        } else {
+          badge.className += 'err';
+          badge.textContent = '凭据过期';
+        }
+        return badge;
+      }
+
+      function renderAccounts(accounts) {
+        const listEl = document.getElementById('account-list');
+        const selectEl = document.getElementById('probe-account');
+        const prevSelected = selectEl.value;
+
+        listEl.replaceChildren();
+        selectEl.replaceChildren();
+        const autoOpt = document.createElement('option');
+        autoOpt.value = '';
+        autoOpt.textContent = '自动选择可用账号';
+        selectEl.appendChild(autoOpt);
+
+        if (!accounts || accounts.length === 0) {
+          const empty = document.createElement('div');
+          empty.className = 'empty-state';
+          empty.textContent = '暂无已登录账号，请在右侧添加账号。';
+          listEl.appendChild(empty);
+          return;
+        }
+
+        for (const acc of accounts) {
+          const opt = document.createElement('option');
+          opt.value = acc.id;
+          opt.textContent = acc.label || acc.id;
+          selectEl.appendChild(opt);
+
+          const card = document.createElement('div');
+          card.className = 'account-card';
+
+          const top = document.createElement('div');
+          top.className = 'account-top';
+
+          const nameWrap = document.createElement('div');
+          nameWrap.className = 'account-name';
+          const nameText = document.createElement('span');
+          nameText.textContent = acc.label || acc.id;
+          nameWrap.appendChild(nameText);
+          nameWrap.appendChild(statusBadge(acc.status));
+          if (acc.quota_plan) {
+            const plan = document.createElement('span');
+            plan.className = 'badge neutral';
+            plan.textContent = acc.quota_plan;
+            nameWrap.appendChild(plan);
+          }
+
+          const actionWrap = document.createElement('div');
+          actionWrap.className = 'actions';
+          const delBtn = document.createElement('button');
+          delBtn.type = 'button';
+          delBtn.className = 'danger';
+          delBtn.textContent = '删除';
+          let confirming = false;
+          delBtn.addEventListener('click', async () => {
+            if (!confirming) {
+              confirming = true;
+              delBtn.textContent = '确认删除';
+              setTimeout(() => {
+                confirming = false;
+                delBtn.textContent = '删除';
+              }, 3500);
+              return;
+            }
+            delBtn.disabled = true;
+            try {
+              await apiFetch('/ui/api/accounts/' + encodeURIComponent(acc.id), { method: 'DELETE' });
+              showToast('账号已删除');
+              await loadStatus();
+            } catch (err) {
+              showToast(err.message);
+              delBtn.disabled = false;
+            }
+          });
+          actionWrap.appendChild(delBtn);
+
+          top.appendChild(nameWrap);
+          top.appendChild(actionWrap);
+          card.appendChild(top);
+
+          const pct = Math.max(0, Math.min(100, (Number(acc.quota_progress) || 0) * 100));
+          const progressWrap = document.createElement('div');
+          progressWrap.className = 'progress-wrap';
+          const progressLabel = document.createElement('div');
+          progressLabel.className = 'progress-label';
+          const pLeft = document.createElement('span');
+          pLeft.textContent = '额度已用';
+          const pRight = document.createElement('span');
+          pRight.textContent = pct.toFixed(1) + '%';
+          progressLabel.appendChild(pLeft);
+          progressLabel.appendChild(pRight);
+          const bar = document.createElement('div');
+          bar.className = 'progress-bar';
+          const fill = document.createElement('div');
+          fill.className = 'progress-fill';
+          fill.style.width = pct.toFixed(1) + '%';
+          bar.appendChild(fill);
+          progressWrap.appendChild(progressLabel);
+          progressWrap.appendChild(bar);
+          card.appendChild(progressWrap);
+
+          const meta = document.createElement('div');
+          meta.className = 'meta-grid';
+          const items = [
+            ['当前模型', acc.active_model || '未记录'],
+            ['设备数', String(acc.device_count ?? 0)],
+            ['JWT 到期', formatTime(acc.jwt_expires_at)],
+            ['额度重置', formatTime(acc.quota_reset_at)],
+          ];
+          for (const [k, v] of items) {
+            const span = document.createElement('span');
+            span.textContent = k + '：';
+            const strong = document.createElement('strong');
+            strong.textContent = v;
+            span.appendChild(strong);
+            meta.appendChild(span);
+          }
+          card.appendChild(meta);
+          listEl.appendChild(card);
+        }
+
+        if (prevSelected) {
+          selectEl.value = prevSelected;
+        }
+      }
+
+      function renderModels(models, recommended) {
+        const modelEl = document.getElementById('probe-model');
+        const prev = modelEl.value;
+        modelEl.replaceChildren();
+        const list = (models && models.length) ? models : [recommended || 'deepseek-v4.1-flash'];
+        for (const m of list) {
+          const opt = document.createElement('option');
+          opt.value = m;
+          opt.textContent = m;
+          modelEl.appendChild(opt);
+        }
+        if (prev && list.includes(prev)) {
+          modelEl.value = prev;
+        } else if (recommended && list.includes(recommended)) {
+          modelEl.value = recommended;
+        }
+      }
+
+      async function loadStatus() {
+        try {
+          const data = await apiFetch('/ui/api/status');
+          document.getElementById('gateway-subtitle').textContent =
+            '监听地址 ' + data.listen_url + ' · 版本 v' + data.version;
+          document.getElementById('stat-sessions').textContent = String(data.active_sessions ?? 0);
+          document.getElementById('stat-accounts').textContent = String((data.accounts || []).length);
+          document.getElementById('stat-apikey').textContent = data.api_key_enabled ? '已启用' : '未启用';
+          document.getElementById('codex-toml').textContent = data.codex_config_toml || '';
+          document.getElementById('codex-cmd').textContent = data.codex_command || '';
+          renderAccounts(data.accounts || []);
+          renderModels(data.models || [], data.recommended_model);
+        } catch (err) {
+          showToast('读取状态失败：' + err.message);
+        }
+      }
+
+      document.querySelectorAll('.tab-btn').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          document.querySelectorAll('.tab-btn').forEach((b) => b.classList.remove('active'));
+          document.querySelectorAll('.form-panel').forEach((p) => p.classList.remove('active'));
+          btn.classList.add('active');
+          document.getElementById('form-' + btn.dataset.tab).classList.add('active');
+        });
+      });
+
+      document.getElementById('btn-refresh-status').addEventListener('click', loadStatus);
+
+      document.getElementById('btn-refresh-quota').addEventListener('click', async (e) => {
+        const btn = e.currentTarget;
+        btn.disabled = true;
+        try {
+          const res = await apiFetch('/ui/api/accounts/refresh-quota', {
+            method: 'POST',
+            body: { account_id: null },
+          });
+          renderAccounts(res.accounts || []);
+          const errCount = Object.keys(res.errors || {}).length;
+          showToast(errCount ? '部分账号额度刷新失败' : '额度已刷新');
+        } catch (err) {
+          showToast(err.message);
+        } finally {
+          btn.disabled = false;
+        }
+      });
+
+      const sendOtpBtn = document.getElementById('btn-send-otp');
+      sendOtpBtn.addEventListener('click', async () => {
+        const form = document.getElementById('form-otp');
+        const phone = form.phone.value.trim();
+        if (!phone) {
+          showToast('请先输入手机号');
+          return;
+        }
+        sendOtpBtn.disabled = true;
+        try {
+          await apiFetch('/ui/api/accounts/send-otp', {
+            method: 'POST',
+            body: { phone },
+          });
+          showToast('验证码已发送');
+          otpCooldown = 60;
+          clearInterval(otpTimer);
+          sendOtpBtn.textContent = otpCooldown + 's 后重发';
+          otpTimer = setInterval(() => {
+            otpCooldown -= 1;
+            if (otpCooldown <= 0) {
+              clearInterval(otpTimer);
+              sendOtpBtn.disabled = false;
+              sendOtpBtn.textContent = '发送验证码';
+            } else {
+              sendOtpBtn.textContent = otpCooldown + 's 后重发';
+            }
+          }, 1000);
+        } catch (err) {
+          showToast(err.message);
+          sendOtpBtn.disabled = false;
+        }
+      });
+
+      document.getElementById('form-otp').addEventListener('submit', async (e) => {
+        e.preventDefault();
+        const form = e.currentTarget;
+        const btn = form.querySelector('button[type="submit"]');
+        btn.disabled = true;
+        try {
+          await apiFetch('/ui/api/accounts/verify-otp', {
+            method: 'POST',
+            body: {
+              phone: form.phone.value.trim(),
+              code: form.code.value.trim(),
+              label: form.label.value.trim() || null,
+            },
+          });
+          form.code.value = '';
+          showToast('手机号登录成功，账号已保存');
+          await loadStatus();
+        } catch (err) {
+          showToast(err.message);
+        } finally {
+          btn.disabled = false;
+        }
+      });
+
+      document.getElementById('form-cookie').addEventListener('submit', async (e) => {
+        e.preventDefault();
+        const form = e.currentTarget;
+        const btn = form.querySelector('button[type="submit"]');
+        btn.disabled = true;
+        try {
+          await apiFetch('/ui/api/accounts/cookie', {
+            method: 'POST',
+            body: {
+              cookie: form.cookie.value.trim(),
+              label: form.label.value.trim() || null,
+            },
+          });
+          form.cookie.value = '';
+          showToast('Cookie 导入成功');
+          await loadStatus();
+        } catch (err) {
+          showToast(err.message);
+        } finally {
+          btn.disabled = false;
+        }
+      });
+
+      document.getElementById('form-desktop').addEventListener('submit', async (e) => {
+        e.preventDefault();
+        const form = e.currentTarget;
+        const btn = form.querySelector('button[type="submit"]');
+        btn.disabled = true;
+        try {
+          await apiFetch('/ui/api/accounts/import-desktop', {
+            method: 'POST',
+            body: {
+              app_data_dir: form.app_data_dir.value.trim() || null,
+              label: form.label.value.trim() || null,
+            },
+          });
+          showToast('桌面端凭据导入成功');
+          await loadStatus();
+        } catch (err) {
+          showToast(err.message);
+        } finally {
+          btn.disabled = false;
+        }
+      });
+
+      const stageNames = {
+        jwt: '1. 获取 JWT',
+        register_device: '2. 注册设备',
+        websocket_hello: '3. WS 建连',
+        sync_tools: '4. 同步工具',
+        send_message: '5. 发送探针消息',
+        invocation_request: '6. 收到工具调用',
+        invocation_ack: '7. 回传 Ack',
+        invocation_result: '8. 回传工具结果',
+        terminal_reply: '9. 收到最终回复',
+      };
+
+      document.getElementById('btn-run-probe').addEventListener('click', async (e) => {
+        const btn = e.currentTarget;
+        const out = document.getElementById('probe-output');
+        btn.disabled = true;
+        btn.textContent = '探针运行中…';
+        try {
+          const res = await apiFetch('/ui/api/probe-tools', {
+            method: 'POST',
+            body: {
+              account: document.getElementById('probe-account').value || null,
+              model: document.getElementById('probe-model').value || null,
+              timeout_sec: 30,
+            },
+          });
+          out.hidden = false;
+          out.replaceChildren();
+
+          const head = document.createElement('div');
+          head.className = 'inline-row';
+          const badge = document.createElement('span');
+          badge.className = 'badge ' + (res.success ? 'ok' : 'err');
+          badge.textContent = res.success ? '探针全部通过' : '探针失败';
+          const elapsed = document.createElement('span');
+          elapsed.className = 'subtitle';
+          elapsed.textContent = '总耗时 ' + (res.elapsed_ms ?? 0) + ' ms';
+          head.appendChild(badge);
+          head.appendChild(elapsed);
+          out.appendChild(head);
+
+          const stages = document.createElement('div');
+          stages.className = 'stage-list';
+          for (const t of res.timings || []) {
+            const chip = document.createElement('span');
+            chip.className = 'stage-chip';
+            const okTag = document.createElement('span');
+            okTag.className = 'badge ok';
+            okTag.textContent = '通过';
+            const label = document.createElement('span');
+            label.textContent = (stageNames[t.stage] || t.stage) + ' · ' + t.elapsed_ms + ' ms';
+            chip.appendChild(okTag);
+            chip.appendChild(label);
+            stages.appendChild(chip);
+          }
+          if (res.failed_stage) {
+            const chip = document.createElement('span');
+            chip.className = 'stage-chip';
+            const errTag = document.createElement('span');
+            errTag.className = 'badge err';
+            errTag.textContent = '失败';
+            const label = document.createElement('span');
+            label.textContent = stageNames[res.failed_stage] || res.failed_stage;
+            chip.appendChild(errTag);
+            chip.appendChild(label);
+            stages.appendChild(chip);
+          }
+          out.appendChild(stages);
+
+          if (res.diagnostic) {
+            const details = document.createElement('details');
+            const summary = document.createElement('summary');
+            summary.textContent = '查看脱敏诊断详情';
+            const pre = document.createElement('pre');
+            pre.textContent = res.diagnostic;
+            details.appendChild(summary);
+            details.appendChild(pre);
+            out.appendChild(details);
+          }
+        } catch (err) {
+          showToast('运行探针失败：' + err.message);
+        } finally {
+          btn.disabled = false;
+          btn.textContent = '运行探针';
+        }
+      });
+
+      async function copyText(elId, label) {
+        const text = document.getElementById(elId).textContent || '';
+        try {
+          await navigator.clipboard.writeText(text);
+          showToast(label + '已复制到剪贴板');
+        } catch {
+          showToast('复制失败，请手动选中复制');
+        }
+      }
+
+      document.getElementById('btn-copy-toml').addEventListener('click', () => copyText('codex-toml', 'Codex 配置'));
+      document.getElementById('btn-copy-cmd').addEventListener('click', () => copyText('codex-cmd', '启动命令'));
+
+      loadStatus();
+    })();
+  </script>
+</body>
+</html>

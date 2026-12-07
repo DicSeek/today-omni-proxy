@@ -1,0 +1,192 @@
+use std::{
+    io::{self, Write},
+    sync::LazyLock,
+};
+
+use regex::{Captures, Regex};
+use serde_json::Value;
+
+const MASK: &str = "[REDACTED]";
+const KEYS: &str = r"authorization|proxy[-_]?authorization|set[-_]?cookie|cookie|(?:__secure-)?better-auth(?:\.|%2e)session_token|session[-_]?token|access[-_]?token|refresh[-_]?token|id[-_]?token|token|jwt|(?:ws[-_]?)?ticket|phone(?:[-_]?number)?|(?:x[-_])?api[-_]?key|encrypted[-_]?key";
+
+static PHONE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\+?(?:[0-9][ .()-]{0,4}){8,14}[0-9]").expect("valid phone pattern")
+});
+
+static HEADERS: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?im)^([ \t]*(?:(?:proxy-)?authorization|(?:set-)?cookie)[ \t]*:[ \t]*)[^\r\n]*(?:\r?\n[ \t]+[^\r\n]*)*")
+        .expect("valid secret header pattern")
+});
+static INLINE_HEADERS: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r#"(?i)(\b(?:(?:proxy-)?authorization|(?:set-)?cookie)[ \t]*[:=][ \t]*)(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\r\n]+)"#,
+    )
+    .expect("valid inline secret header pattern")
+});
+static FIELDS: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(&format!(
+        r#"(?i)(\b(?:{KEYS})(?:\\?["'])?\s*(?:=|:|%3d|%3a)\s*)(?:\[REDACTED\]|\\".*?\\"|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|(?:bearer|basic)\s+[^\s,;&}}\]"'<>]+|[^\s,;&}}\]"'<>]+)"#
+    ))
+    .expect("valid secret field pattern")
+});
+static BEARER: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?i)\bbearer(?:\s+|%20|\+)[^\s,;&}\]"'<>]+"#).expect("valid bearer pattern")
+});
+static JWT: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+").expect("valid JWT pattern")
+});
+static KEY: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(&format!(r"(?i)^(?:{KEYS})$")).expect("valid field key pattern"));
+
+pub fn redact_text(text: &str) -> String {
+    if text.trim_start().starts_with(['{', '['])
+        && let Ok(value) = serde_json::from_str::<Value>(text)
+    {
+        return redact_json(&value).to_string();
+    }
+    redact_fragment(text)
+}
+
+pub(crate) fn redact_status_text<'a>(
+    text: &str,
+    secrets: impl IntoIterator<Item = &'a str>,
+) -> String {
+    if secrets
+        .into_iter()
+        .any(|secret| !secret.is_empty() && text.contains(secret))
+    {
+        return MASK.into();
+    }
+    PHONE.replace_all(&redact_text(text), MASK).into_owned()
+}
+
+fn redact_fragment(text: &str) -> String {
+    let text = HEADERS.replace_all(text, |captures: &Captures<'_>| {
+        format!("{}{MASK}", &captures[1])
+    });
+    let text = INLINE_HEADERS.replace_all(&text, |captures: &Captures<'_>| {
+        format!("{}{MASK}", &captures[1])
+    });
+    let text = FIELDS.replace_all(&text, |captures: &Captures<'_>| {
+        format!("{}{MASK}", &captures[1])
+    });
+    let text = BEARER.replace_all(&text, MASK);
+    JWT.replace_all(&text, MASK).into_owned()
+}
+
+pub fn redact_json(value: &Value) -> Value {
+    match value {
+        Value::Object(object) => Value::Object(
+            object
+                .iter()
+                .map(|(field, value)| {
+                    let value = if KEY.is_match(field) {
+                        Value::String(MASK.into())
+                    } else {
+                        redact_json(value)
+                    };
+                    (redact_fragment(field), value)
+                })
+                .collect(),
+        ),
+        Value::Array(array) => Value::Array(array.iter().map(redact_json).collect()),
+        Value::String(text) => Value::String(redact_text(text)),
+        value => value.clone(),
+    }
+}
+
+pub fn init_logging(level: &str) {
+    let level = level
+        .parse::<tracing_subscriber::filter::LevelFilter>()
+        .unwrap_or(tracing_subscriber::filter::LevelFilter::INFO);
+    let filter = tracing_subscriber::EnvFilter::new(format!(
+        "off,today_codex_gateway={level},today_gw={level}"
+    ));
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_ansi(false)
+        .with_writer(RedactingStderr::default)
+        .try_init();
+}
+
+#[derive(Default)]
+struct RedactingStderr(Vec<u8>);
+
+impl Write for RedactingStderr {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0.write(bytes)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        let bytes = std::mem::take(&mut self.0);
+        if !bytes.is_empty() {
+            let text = redact_text(&String::from_utf8_lossy(&bytes));
+            io::stderr().lock().write_all(text.as_bytes())?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for RedactingStderr {
+    fn drop(&mut self) {
+        let _ = self.flush();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn redacts_nested_fields_and_embedded_secrets() {
+        let value = json!({
+            "authorization": "Bearer auth-one",
+            "headers": [{"Cookie": "foo=cookie-one; bar=cookie-two"}],
+            "phoneNumber": 1234567,
+            "body": "JWT=jwt-one ticket=ticket-one sessionToken=\"session one\" x-api-key=api-one",
+            "url": "/ws?ticket=ticket-two&ok=true",
+            "jwt": {"wrapped": "jwt-two"},
+            "safe": "retained"
+        });
+        let value = redact_json(&value);
+        let text = value.to_string();
+        for secret in [
+            "auth-one",
+            "cookie-one",
+            "cookie-two",
+            "1234567",
+            "jwt-one",
+            "ticket-one",
+            "session one",
+            "api-one",
+            "ticket-two",
+            "jwt-two",
+        ] {
+            assert!(!text.contains(secret));
+        }
+        assert_eq!(value["safe"], "retained");
+    }
+
+    #[test]
+    fn redacts_headers_and_json_diagnostics() {
+        let text = redact_text(
+            "Authorization: Basic secret-a==\r\nCookie: arbitrary=secret-b; another=secret-c\r\n\
+             {\"better-auth.session_token\":\"secret-d\",\"apiKey\":\"secret-e\",\"safe\":3}\n\
+             failure: Bearer secret-f\n\
+             rejected Authorization: Digest username=\"secret-g\", response=\"secret-h\"",
+        );
+        assert!(!text.contains("secret"));
+        assert!(text.contains("\"safe\":3"));
+        assert_eq!(redact_text(&text), text);
+    }
+
+    #[test]
+    fn redacts_nested_values_in_serialized_json() {
+        let text = redact_text(r#"{"ticket":{"parts":["wrapped-credential"]},"safe":true}"#);
+        assert_eq!(
+            serde_json::from_str::<Value>(&text).unwrap(),
+            json!({"ticket": MASK, "safe": true})
+        );
+    }
+}
