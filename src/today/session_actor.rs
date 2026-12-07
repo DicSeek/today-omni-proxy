@@ -69,9 +69,14 @@ impl TurnSubscription {
     }
 }
 
-struct Command {
-    request: NormalizedTurnRequest,
-    reply: oneshot::Sender<Result<TurnSubscription, TodayHttpError>>,
+enum Command {
+    Turn {
+        request: Box<NormalizedTurnRequest>,
+        reply: oneshot::Sender<Result<TurnSubscription, TodayHttpError>>,
+    },
+    Preempt {
+        reply: oneshot::Sender<bool>,
+    },
 }
 
 #[derive(Clone)]
@@ -80,12 +85,18 @@ struct ActorHandle {
     sender: mpsc::Sender<Command>,
 }
 
+struct IdleLease {
+    account_id: String,
+    idle_since: Instant,
+}
+
 #[derive(Default)]
 struct Routes {
     actors: HashMap<String, ActorHandle>,
     calls: HashMap<String, ActorHandle>,
     responses: HashMap<String, ActorHandle>,
     sessions: HashMap<String, ActorHandle>,
+    idle_leases: HashMap<String, IdleLease>,
     tasks: JoinSet<()>,
 }
 
@@ -211,7 +222,10 @@ impl SessionManager {
         let (reply, response) = oneshot::channel();
         actor
             .sender
-            .send(Command { request, reply })
+            .send(Command::Turn {
+                request: Box::new(request),
+                reply,
+            })
             .await
             .map_err(|_| actor_error("Today session has closed"))?;
         response
@@ -288,7 +302,8 @@ pub struct TodaySessionActor {
     conversation_id: Option<String>,
     cursor: RunCursor,
     turn: Option<ActiveTurn>,
-    pending_calls: Vec<PendingCall>,
+    awaiting_calls: Vec<PendingCall>,
+    queued_calls: Vec<PendingCall>,
     seen_invocations: HashSet<String>,
     coalesce_start: Option<Instant>,
     coalesce_deadline: Option<Instant>,
@@ -297,6 +312,7 @@ pub struct TodaySessionActor {
     idle_deadline: Instant,
     batch_needs_rebuild: bool,
     resumed_native: bool,
+    evicted: bool,
 }
 
 impl TodaySessionActor {
@@ -320,7 +336,8 @@ impl TodaySessionActor {
             conversation_id: None,
             cursor: RunCursor::default(),
             turn: None,
-            pending_calls: Vec::new(),
+            awaiting_calls: Vec::new(),
+            queued_calls: Vec::new(),
             seen_invocations: HashSet::new(),
             coalesce_start: None,
             coalesce_deadline: None,
@@ -329,6 +346,7 @@ impl TodaySessionActor {
             idle_deadline: after(deps.config.session_idle_ttl_ms),
             batch_needs_rebuild: false,
             resumed_native: false,
+            evicted: false,
         }
     }
 
@@ -350,11 +368,22 @@ impl TodaySessionActor {
         loop {
             let turn_deadline = self.turn.as_ref().map(|turn| turn.deadline);
             let idle_deadline = self.turn.is_none().then_some(self.idle_deadline);
+            let turn_closed = async {
+                if let Some(turn) = &self.turn {
+                    turn.events.closed().await;
+                } else {
+                    pending::<()>().await;
+                }
+            };
             tokio::select! {
                 biased;
                 _ = wait_for(turn_deadline) => self.fail("Today turn timed out"),
+                _ = turn_closed => {
+                    self.abort_disconnected_consumer().await;
+                    break;
+                }
                 _ = wait_for(idle_deadline) => break,
-                _ = wait_for(self.coalesce_deadline) => self.emit_batch(),
+                _ = wait_for(self.coalesce_deadline) => self.emit_batch().await,
                 _ = wait_for(self.progress_deadline) => self.progress().await,
                 _ = wait_for(self.backfill_deadline) => {
                     if let Err(error) = self.poll_backfill().await { self.fail(&error.to_string()); }
@@ -384,10 +413,36 @@ impl TodaySessionActor {
     }
 
     async fn handle_command(&mut self, command: Command) {
-        if command.reply.is_closed() {
+        match command {
+            Command::Preempt { reply } => {
+                if self.state == ActorState::CompletedIdle {
+                    self.clear_idle_lease();
+                    if let Some(ws) = self.ws.take() {
+                        ws.shutdown().await;
+                    }
+                    self.binding.take();
+                    self.conversation_id = None;
+                    self.evicted = true;
+                    let _ = reply.send(true);
+                } else {
+                    let _ = reply.send(false);
+                }
+            }
+            Command::Turn { request, reply } => {
+                self.handle_turn_command(*request, reply).await;
+            }
+        }
+    }
+
+    async fn handle_turn_command(
+        &mut self,
+        request: NormalizedTurnRequest,
+        reply: oneshot::Sender<Result<TurnSubscription, TodayHttpError>>,
+    ) {
+        if reply.is_closed() {
             return;
         }
-        let allowed = if command.request.tool_outputs.is_empty() {
+        let allowed = if request.tool_outputs.is_empty() {
             matches!(self.state, ActorState::Idle | ActorState::CompletedIdle)
         } else {
             matches!(
@@ -396,24 +451,24 @@ impl TodaySessionActor {
             )
         };
         if !allowed {
-            let _ = command.reply.send(Err(actor_error(
+            let _ = reply.send(Err(actor_error(
                 "Today session is busy or waiting for tool outputs",
             )));
             return;
         }
-        if let Err(error) = self.validate_outputs(&command.request.tool_outputs) {
-            let _ = command.reply.send(Err(error));
+        if let Err(error) = self.validate_outputs(&request.tool_outputs) {
+            let _ = reply.send(Err(error));
             return;
         }
-        let mapper = if command.request.tool_outputs.is_empty() {
+        let mapper = if request.tool_outputs.is_empty() {
             match ToolMapper::new(
-                &command.request.tools,
-                &command.request.tool_choice,
+                &request.tools,
+                &request.tool_choice,
                 self.config.allow_cloud_web_search,
             ) {
                 Ok(mapper) => Some(mapper),
                 Err(error) => {
-                    let _ = command.reply.send(Err(TodayHttpError::new(
+                    let _ = reply.send(Err(TodayHttpError::new(
                         HttpErrorKind::Configuration,
                         &error.to_string(),
                     )));
@@ -423,6 +478,7 @@ impl TodaySessionActor {
         } else {
             None
         };
+        self.clear_idle_lease();
         let response_id = format!("resp_{}", Uuid::new_v4().simple());
         let (events, receiver) = mpsc::unbounded_channel();
         let (recovery, recovery_updates) = watch::channel(RecoveryMeta::default());
@@ -435,14 +491,14 @@ impl TodaySessionActor {
             pump_count: 0,
             backfill_reconnects: 0,
         });
-        let session_key = command.request.session_key.clone();
-        let requested_model = command.request.model.trim().to_owned();
+        let session_key = request.session_key.clone();
+        let requested_model = request.model.trim().to_owned();
         let limit = Duration::from_millis(self.config.turn_timeout_ms);
         let result = timeout(limit, async {
             if let Some(mapper) = mapper {
-                self.begin(command.request, mapper).await
+                self.begin(request, mapper).await
             } else {
-                self.resume(command.request).await
+                self.resume(request).await
             }
         })
         .await
@@ -450,20 +506,25 @@ impl TodaySessionActor {
         match result {
             Ok(()) => {
                 self.register_response(&response_id, session_key);
-                let _ = command.reply.send(Ok(TurnSubscription {
-                    response_id,
-                    model: if requested_model.is_empty() {
-                        self.model.clone()
-                    } else {
-                        requested_model
-                    },
-                    events: receiver,
-                    recovery: recovery_updates,
-                }));
+                if reply
+                    .send(Ok(TurnSubscription {
+                        response_id,
+                        model: if requested_model.is_empty() {
+                            self.model.clone()
+                        } else {
+                            requested_model
+                        },
+                        events: receiver,
+                        recovery: recovery_updates,
+                    }))
+                    .is_err()
+                {
+                    self.abort_disconnected_consumer().await;
+                }
             }
             Err(error) => {
                 self.fail(&error.to_string());
-                let _ = command.reply.send(Err(error));
+                let _ = reply.send(Err(error));
             }
         }
     }
@@ -476,7 +537,7 @@ impl TodaySessionActor {
         for output in outputs {
             if !ids.insert(output.call_id.as_str())
                 || !self
-                    .pending_calls
+                    .awaiting_calls
                     .iter()
                     .any(|pending| pending.call.call_id == output.call_id)
             {
@@ -484,7 +545,7 @@ impl TodaySessionActor {
             }
         }
         if self
-            .pending_calls
+            .awaiting_calls
             .iter()
             .any(|pending| !pending.cancelled && !ids.contains(pending.call.call_id.as_str()))
         {
@@ -509,16 +570,31 @@ impl TodaySessionActor {
             self.instructions = request.instructions;
         }
         self.mapper = Some(mapper);
+        let was_evicted = std::mem::take(&mut self.evicted);
+        if was_evicted {
+            self.set_recovery(RecoveryMode::Rebuilt);
+        }
         self.ensure_connected(request.preferred_account_id.as_deref())
             .await?;
         let new_task = self.conversation_id.is_none();
         let fresh = self.fresh_messages(request.messages);
-        let instructions = if new_task || instructions_changed {
+        let instructions = if was_evicted {
+            truncate_tool_result(&self.instructions, REBUILD_INSTRUCTION_BYTES)
+        } else if new_task || instructions_changed {
             self.instructions.clone()
         } else {
             String::new()
         };
-        if new_task {
+        if was_evicted {
+            let mut full_history = self.history.clone();
+            full_history.extend(fresh.iter().cloned());
+            self.post_new_task(
+                &instructions,
+                &full_history,
+                request.preferred_account_id.as_deref(),
+            )
+            .await?;
+        } else if new_task {
             self.post_new_task(
                 &instructions,
                 &fresh,
@@ -546,7 +622,7 @@ impl TodaySessionActor {
             .into_iter()
             .map(|output| (output.call_id.clone(), output))
             .collect();
-        let pending = std::mem::take(&mut self.pending_calls);
+        let pending = std::mem::take(&mut self.awaiting_calls);
         self.remove_call_routes(&pending);
         self.progress_deadline = None;
         let mut results = Vec::new();
@@ -605,10 +681,21 @@ impl TodaySessionActor {
             }
         }
         if native {
-            self.state = ActorState::Streaming;
             self.resumed_native = true;
+            if !self.queued_calls.is_empty() {
+                self.state = ActorState::CoalescingTools;
+                let now = Instant::now();
+                let started = *self.coalesce_start.get_or_insert(now);
+                self.coalesce_deadline = Some(
+                    (now + Duration::from_millis(self.config.coalesce_window_ms))
+                        .min(started + Duration::from_millis(self.config.coalesce_max_ms)),
+                );
+            } else {
+                self.state = ActorState::Streaming;
+            }
             Ok(())
         } else {
+            self.queued_calls.clear();
             self.rebuild().await
         }
     }
@@ -633,33 +720,123 @@ impl TodaySessionActor {
             }
             return result;
         }
-        let mut failure = actor_error("no usable Today account or connector device");
-        for account in self.accounts.ranked_accounts(&self.model, preferred) {
-            let attempt = async {
-                let jwt = self.accounts.jwt(&account).await?;
-                let mut lease = self
-                    .devices
-                    .acquire(&account, &jwt, &mapper.tools_hash)
-                    .await?;
-                let ws = TodayWsClient::connect(&self.config, &self.http, &jwt, lease.device_id())
-                    .await?;
-                lease.sync_tools(&jwt, mapper).await?;
-                Ok((lease, ws))
+        let wait_deadline =
+            Instant::now() + Duration::from_millis(self.config.device_acquire_wait_ms);
+        loop {
+            let notified = self.devices.slot_notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            let accounts = self.accounts.ranked_accounts(&self.model, preferred);
+            if accounts.is_empty() {
+                return Err(actor_error("no usable Today account or connector device"));
             }
-            .await;
-            match attempt {
-                Ok((lease, ws)) => {
-                    self.binding = Some(lease);
-                    self.ws = Some(ws);
-                    return Ok(());
+            let mut any_busy = false;
+            let mut failure: Option<TodayHttpError> = None;
+            for account in accounts {
+                let jwt = match self.accounts.jwt(&account).await {
+                    Ok(jwt) => jwt,
+                    Err(error) => {
+                        self.accounts.record_request_error(&account, &error)?;
+                        failure = Some(error);
+                        continue;
+                    }
+                };
+                let acquired = loop {
+                    match self
+                        .devices
+                        .try_acquire(&account, &jwt, &mapper.tools_hash)
+                        .await
+                    {
+                        Ok(Some(lease)) => break Ok(Some(lease)),
+                        Ok(None) => {
+                            if self.try_preempt_idle(&account).await {
+                                continue;
+                            }
+                            any_busy = true;
+                            break Ok(None);
+                        }
+                        Err(error) => {
+                            self.accounts.record_request_error(&account, &error)?;
+                            failure = Some(error);
+                            break Err(());
+                        }
+                    }
+                };
+                let Ok(Some(mut lease)) = acquired else {
+                    continue;
+                };
+                let attempt = async {
+                    let ws =
+                        TodayWsClient::connect(&self.config, &self.http, &jwt, lease.device_id())
+                            .await?;
+                    lease.sync_tools(&jwt, mapper).await?;
+                    Ok((lease, ws))
                 }
-                Err(error) => {
-                    self.accounts.record_request_error(&account, &error)?;
-                    failure = error;
+                .await;
+                match attempt {
+                    Ok((lease, ws)) => {
+                        self.binding = Some(lease);
+                        self.ws = Some(ws);
+                        return Ok(());
+                    }
+                    Err(error) => {
+                        self.accounts.record_request_error(&account, &error)?;
+                        failure = Some(error);
+                    }
+                }
+            }
+            if !any_busy {
+                return Err(failure.unwrap_or_else(|| {
+                    actor_error("no usable Today account or connector device")
+                }));
+            }
+            if self.turn.as_ref().is_some_and(|t| t.events.is_closed()) {
+                return Err(actor_error("Today consumer disconnected"));
+            }
+            let now = Instant::now();
+            if now >= wait_deadline {
+                return Err(device_pool_busy_error(self.config.device_acquire_wait_ms));
+            }
+            let consumer_closed = async {
+                if let Some(turn) = &self.turn {
+                    turn.events.closed().await;
+                } else {
+                    pending::<()>().await;
+                }
+            };
+            tokio::select! {
+                biased;
+                _ = consumer_closed => {
+                    return Err(actor_error("Today consumer disconnected"));
+                }
+                _ = &mut notified => {}
+                _ = sleep_until(wait_deadline) => {
+                    return Err(device_pool_busy_error(self.config.device_acquire_wait_ms));
                 }
             }
         }
-        Err(failure)
+    }
+
+    async fn try_preempt_idle(&self, account_id: &str) -> bool {
+        let candidate = self.manager.upgrade().and_then(|manager| {
+            let mut routes = manager.routes.lock().unwrap();
+            let victim_id = routes
+                .idle_leases
+                .iter()
+                .filter(|(_, info)| info.account_id == account_id)
+                .min_by_key(|(_, info)| info.idle_since)
+                .map(|(id, _)| id.clone())?;
+            routes.idle_leases.remove(&victim_id);
+            routes.actors.get(&victim_id).cloned()
+        });
+        let Some(actor) = candidate else {
+            return false;
+        };
+        let (reply, rx) = oneshot::channel();
+        if actor.sender.send(Command::Preempt { reply }).await.is_err() {
+            return false;
+        }
+        rx.await.unwrap_or(false)
     }
 
     async fn post_new_task(
@@ -826,7 +1003,10 @@ impl TodaySessionActor {
                 let is_done = update.is_done;
                 let usage = update.usage;
                 let matches = self.matches_scope(&update.scope);
-                self.apply_message(update);
+                if !self.apply_message(update) {
+                    self.abort_disconnected_consumer().await;
+                    return Ok(());
+                }
                 if is_done
                     && matches
                     && self.state == ActorState::Streaming
@@ -893,7 +1073,7 @@ impl TodaySessionActor {
             client_message_id: request.client_message_id,
             origin_client_message_ids: Vec::new(),
         };
-        let mapped = if self.is_running() && self.matches_scope(&scope) {
+        let mapped = if self.can_accept_invocation() && self.matches_scope(&scope) {
             self.mapper.as_ref().and_then(|mapper| {
                 mapper
                     .tool_call(
@@ -917,27 +1097,32 @@ impl TodaySessionActor {
         };
         self.observe_scope(&scope);
         self.seen_invocations.insert(request.invocation_id.clone());
-        self.pending_calls.push(PendingCall {
+        self.queued_calls.push(PendingCall {
             call,
             upstream_id: Some(request.invocation_id),
             cancelled: false,
         });
-        self.state = ActorState::CoalescingTools;
-        self.backfill_deadline = None;
-        let now = Instant::now();
-        let started = *self.coalesce_start.get_or_insert(now);
-        self.coalesce_deadline = Some(
-            (now + Duration::from_millis(self.config.coalesce_window_ms))
-                .min(started + Duration::from_millis(self.config.coalesce_max_ms)),
-        );
+        if self.is_running() {
+            self.state = ActorState::CoalescingTools;
+            self.backfill_deadline = None;
+            let now = Instant::now();
+            let started = *self.coalesce_start.get_or_insert(now);
+            self.coalesce_deadline = Some(
+                (now + Duration::from_millis(self.config.coalesce_window_ms))
+                    .min(started + Duration::from_millis(self.config.coalesce_max_ms)),
+            );
+        }
         Ok(())
     }
 
     fn cancel_invocation(&mut self, id: &str) {
-        if self.state == ActorState::CoalescingTools {
-            self.pending_calls
-                .retain(|call| call.upstream_id.as_deref() != Some(id));
-            if self.pending_calls.is_empty() {
+        if let Some(pos) = self
+            .queued_calls
+            .iter()
+            .position(|call| call.upstream_id.as_deref() == Some(id))
+        {
+            self.queued_calls.remove(pos);
+            if self.state == ActorState::CoalescingTools && self.queued_calls.is_empty() {
                 self.coalesce_start = None;
                 self.coalesce_deadline = None;
                 if self.batch_needs_rebuild {
@@ -947,7 +1132,7 @@ impl TodaySessionActor {
                 }
             }
         } else if let Some(call) = self
-            .pending_calls
+            .awaiting_calls
             .iter_mut()
             .find(|call| call.upstream_id.as_deref() == Some(id))
         {
@@ -955,15 +1140,13 @@ impl TodaySessionActor {
         }
     }
 
-    fn emit_batch(&mut self) {
+    async fn emit_batch(&mut self) {
         self.coalesce_start = None;
         self.coalesce_deadline = None;
         self.backfill_deadline = None;
-        let calls: Vec<_> = self
-            .pending_calls
-            .iter()
-            .map(|pending| pending.call.clone())
-            .collect();
+        let batch = std::mem::take(&mut self.queued_calls);
+        let calls: Vec<_> = batch.iter().map(|pending| pending.call.clone()).collect();
+        self.awaiting_calls = batch;
         if let Some(turn) = self.turn.take() {
             let previous_batch = std::mem::take(&mut self.batch_history);
             self.extend_history(previous_batch);
@@ -992,7 +1175,9 @@ impl TodaySessionActor {
             }
             self.batch_needs_rebuild = false;
             self.idle_deadline = after(self.config.session_idle_ttl_ms);
-            let _ = turn.events.send(ActorTurnEvent::ToolCalls(calls));
+            if turn.events.send(ActorTurnEvent::ToolCalls(calls)).is_err() {
+                self.abort_disconnected_consumer().await;
+            }
         }
     }
 
@@ -1001,7 +1186,7 @@ impl TodaySessionActor {
             self.mark_rebuilding();
             return;
         };
-        for call in &self.pending_calls {
+        for call in self.awaiting_calls.iter().chain(&self.queued_calls) {
             if !call.cancelled
                 && let Some(id) = &call.upstream_id
                 && ws.send_invocation_progress(id).await.is_err()
@@ -1162,7 +1347,10 @@ impl TodaySessionActor {
             if matches_run {
                 update.scope.client_message_id = None;
             }
-            self.apply_message(update);
+            if !self.apply_message(update) {
+                self.abort_disconnected_consumer().await;
+                return Ok(());
+            }
             let status = entry["runStatus"]
                 .as_str()
                 .or_else(|| entry["run"]["status"].as_str())
@@ -1189,18 +1377,18 @@ impl TodaySessionActor {
         Ok(())
     }
 
-    fn apply_message(&mut self, update: MessageUpdate) {
+    fn apply_message(&mut self, update: MessageUpdate) -> bool {
         if !self.is_running() || !self.matches_scope(&update.scope) {
-            return;
+            return true;
         }
         self.observe_scope(&update.scope);
         if !update.has_content() {
-            return;
+            return true;
         }
         if let Some(id) = update.event_id
             && !self.cursor.seen_events.insert(id)
         {
-            return;
+            return true;
         }
         let message_id = if let Some(id) = update.message_id {
             self.cursor.last_message_id = Some(id.clone());
@@ -1221,14 +1409,22 @@ impl TodaySessionActor {
         );
         let text = append_update(&mut cursor.text, update.text, update.text_delta);
         if let Some(turn) = &mut self.turn {
-            if let Some(reasoning) = reasoning {
-                let _ = turn.events.send(ActorTurnEvent::ReasoningDelta(reasoning));
+            if let Some(reasoning) = reasoning
+                && turn
+                    .events
+                    .send(ActorTurnEvent::ReasoningDelta(reasoning))
+                    .is_err()
+            {
+                return false;
             }
             if let Some(text) = text {
                 turn.text.push_str(&text);
-                let _ = turn.events.send(ActorTurnEvent::TextDelta(text));
+                if turn.events.send(ActorTurnEvent::TextDelta(text)).is_err() {
+                    return false;
+                }
             }
         }
+        true
     }
 
     async fn finish(&mut self, usage: TokenUsage) -> Result<(), TodayHttpError> {
@@ -1255,9 +1451,9 @@ impl TodaySessionActor {
             })
             .collect();
         if !fallback.is_empty() {
-            self.pending_calls = fallback;
+            self.queued_calls = fallback;
             self.batch_needs_rebuild = true;
-            self.emit_batch();
+            self.emit_batch().await;
             return Ok(());
         }
         let required = matches!(
@@ -1302,10 +1498,15 @@ impl TodaySessionActor {
         self.backfill_deadline = None;
         self.state = ActorState::CompletedIdle;
         self.idle_deadline = after(self.config.session_idle_ttl_ms);
+        self.register_idle_lease();
         let recovery = turn.recovery.borrow().clone();
-        let _ = turn
+        if turn
             .events
-            .send(ActorTurnEvent::Completed { usage, recovery });
+            .send(ActorTurnEvent::Completed { usage, recovery })
+            .is_err()
+        {
+            self.abort_disconnected_consumer().await;
+        }
         Ok(())
     }
 
@@ -1313,6 +1514,13 @@ impl TodaySessionActor {
         matches!(
             self.state,
             ActorState::Streaming | ActorState::CoalescingTools
+        )
+    }
+
+    fn can_accept_invocation(&self) -> bool {
+        matches!(
+            self.state,
+            ActorState::Streaming | ActorState::CoalescingTools | ActorState::SuspendedWaitingTools
         )
     }
 
@@ -1345,12 +1553,64 @@ impl TodaySessionActor {
 
     fn fail(&mut self, message: &str) {
         self.state = ActorState::Failed;
+        self.clear_idle_lease();
         if let Some(turn) = self.turn.take() {
             let recovery = turn.recovery.borrow().clone();
             let _ = turn.events.send(ActorTurnEvent::Error {
                 message: redact_text(message),
                 recovery,
             });
+        }
+    }
+
+    async fn abort_disconnected_consumer(&mut self) {
+        self.state = ActorState::Failed;
+        self.turn.take();
+        self.coalesce_start = None;
+        self.coalesce_deadline = None;
+        self.progress_deadline = None;
+        self.backfill_deadline = None;
+        self.clear_idle_lease();
+        let awaiting = std::mem::take(&mut self.awaiting_calls);
+        self.remove_call_routes(&awaiting);
+        self.queued_calls.clear();
+        if let Some(ws) = self.ws.take() {
+            ws.shutdown().await;
+        }
+        self.binding.take();
+        self.remove_all_routes();
+    }
+
+    fn register_idle_lease(&self) {
+        if let Some(lease) = &self.binding {
+            let account_id = lease.account_id().to_owned();
+            self.update_routes(|routes, _| {
+                routes.idle_leases.insert(
+                    self.id.clone(),
+                    IdleLease {
+                        account_id,
+                        idle_since: Instant::now(),
+                    },
+                );
+            });
+            self.devices.notify_slot_available();
+        }
+    }
+
+    fn clear_idle_lease(&self) {
+        self.update_routes(|routes, _| {
+            routes.idle_leases.remove(&self.id);
+        });
+    }
+
+    fn remove_all_routes(&self) {
+        if let Some(manager) = self.manager.upgrade() {
+            let mut routes = manager.routes.lock().unwrap();
+            routes.idle_leases.remove(&self.id);
+            routes.calls.retain(|_, actor| actor.id != self.id);
+            routes.responses.retain(|_, actor| actor.id != self.id);
+            routes.sessions.retain(|_, actor| actor.id != self.id);
+            routes.actors.remove(&self.id);
         }
     }
 
@@ -1433,12 +1693,7 @@ impl Drop for TodaySessionActor {
     fn drop(&mut self) {
         self.ws.take();
         self.binding.take();
-        self.update_routes(|routes, _| {
-            routes.calls.retain(|_, actor| actor.id != self.id);
-            routes.responses.retain(|_, actor| actor.id != self.id);
-            routes.sessions.retain(|_, actor| actor.id != self.id);
-            routes.actors.remove(&self.id);
-        });
+        self.remove_all_routes();
     }
 }
 
@@ -1488,6 +1743,17 @@ fn after(ms: u64) -> Instant {
 
 fn actor_error(message: &str) -> TodayHttpError {
     TodayHttpError::new(HttpErrorKind::Unavailable, message)
+}
+
+fn device_pool_busy_error(wait_ms: u64) -> TodayHttpError {
+    let mut error = TodayHttpError::new(
+        HttpErrorKind::Unavailable,
+        "all connector device slots are busy",
+    );
+    error.status = Some(StatusCode::SERVICE_UNAVAILABLE);
+    let retry_secs = (wait_ms / 1000).clamp(1, 5);
+    error.retry_after = Some(Duration::from_secs(retry_secs));
+    error
 }
 
 #[cfg(test)]

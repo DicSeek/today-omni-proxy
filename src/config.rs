@@ -57,6 +57,7 @@ pub struct GatewayConfig {
     pub session_idle_ttl_ms: u64,
     pub turn_timeout_ms: u64,
     pub ws_connect_timeout_ms: u64,
+    pub device_acquire_wait_ms: u64,
     pub attachment_threshold_bytes: usize,
     pub tool_result_max_bytes: usize,
     pub max_devices_per_account: usize,
@@ -88,6 +89,7 @@ impl Default for GatewayConfig {
             session_idle_ttl_ms: 1_800_000,
             turn_timeout_ms: 300_000,
             ws_connect_timeout_ms: 15_000,
+            device_acquire_wait_ms: 30_000,
             attachment_threshold_bytes: 65_536,
             tool_result_max_bytes: 122_880,
             max_devices_per_account: 3,
@@ -140,6 +142,7 @@ impl GatewayConfig {
         setting!(session_idle_ttl_ms, "SESSION_IDLE_TTL_MS");
         setting!(turn_timeout_ms, "TURN_TIMEOUT_MS");
         setting!(ws_connect_timeout_ms, "WS_CONNECT_TIMEOUT_MS");
+        setting!(device_acquire_wait_ms, "DEVICE_ACQUIRE_WAIT_MS");
         setting!(attachment_threshold_bytes, "ATTACHMENT_THRESHOLD_BYTES");
         setting!(tool_result_max_bytes, "TOOL_RESULT_MAX_BYTES");
         setting!(max_devices_per_account, "MAX_DEVICES_PER_ACCOUNT");

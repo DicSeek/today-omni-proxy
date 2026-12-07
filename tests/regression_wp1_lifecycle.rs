@@ -41,7 +41,6 @@ fn tool_request(tools: bool) -> NormalizedTurnRequest {
 }
 
 #[tokio::test]
-#[ignore = "pending WP1: F01"]
 async fn f01_single_account_preempts_idle_sessions_and_rebuilds_evicted_session() {
     let gw = Gateway::start(Scenario::Simple).await;
     let mut first_response_id = String::new();
@@ -91,7 +90,6 @@ async fn f01_single_account_preempts_idle_sessions_and_rebuilds_evicted_session(
 }
 
 #[tokio::test]
-#[ignore = "pending WP1: F07"]
 async fn f07_late_parallel_tool_call_is_exposed_not_rejected() {
     let dir = tempfile::tempdir().unwrap();
     let mock = MockToday::start(Faults {
@@ -154,7 +152,6 @@ async fn f07_late_parallel_tool_call_is_exposed_not_rejected() {
 }
 
 #[tokio::test]
-#[ignore = "pending WP1: F14"]
 async fn f14_client_disconnect_before_tool_batch_stops_run_and_cleans_session() {
     let dir = tempfile::tempdir().unwrap();
     let mock = MockToday::start(Faults {
@@ -180,4 +177,159 @@ async fn f14_client_disconnect_before_tool_batch_stops_run_and_cleans_session() 
     assert_eq!(before_progress, 0);
     assert_eq!(after_progress, 0);
     manager.shutdown().await;
+}
+
+#[tokio::test]
+async fn f01_busy_device_slots_wait_then_return_503_with_retry_after() {
+    let gw = Gateway::configure(Scenario::ToolLoop, "busy-acct", |config| {
+        config.max_devices_per_account = 1;
+        config.device_acquire_wait_ms = 120;
+    })
+    .await;
+
+    let first = gw
+        .post(
+            "/v1/responses",
+            json!({
+                "model": "glm-5.3",
+                "input": "Hold slot in SuspendedWaitingTools",
+                "tools": [{
+                    "type": "function",
+                    "name": "exec_command",
+                    "description": "test",
+                    "parameters": {"type": "object"}
+                }],
+                "stream": false
+            }),
+        )
+        .await;
+    let first_body: Value = first.json().await.unwrap();
+    assert!(
+        first_body["output"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["type"] == "function_call")
+    );
+
+    let start = tokio::time::Instant::now();
+    let second = gw
+        .client
+        .post(gw.url("/v1/responses"))
+        .header("session_id", "second-session")
+        .json(&json!({
+            "model": "glm-5.3",
+            "input": "Should wait then 503",
+            "stream": false
+        }))
+        .send()
+        .await
+        .unwrap();
+    let elapsed = start.elapsed();
+    assert_eq!(second.status().as_u16(), 503);
+    assert!(
+        second.headers().contains_key(reqwest::header::RETRY_AFTER),
+        "503 response should include Retry-After header"
+    );
+    assert!(
+        elapsed >= Duration::from_millis(100),
+        "expected bounded wait before 503, got {elapsed:?}"
+    );
+    gw.server.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn f01_busy_device_slot_wakes_on_release_within_wait_window() {
+    let dir = tempfile::tempdir().unwrap();
+    let mock = MockToday::start(Faults {
+        scenario: Scenario::ToolLoop,
+        ..Faults::default()
+    })
+    .await;
+    let mut config = mock.config(dir.path());
+    config.max_devices_per_account = 1;
+    config.device_acquire_wait_ms = 2_000;
+    let manager = mock.manager(&config);
+    MockToday::add_account(&manager, "wake-acct", 3_600);
+
+    let turn1 = manager.dispatch_turn(tool_request(true)).await.unwrap();
+    wait_until(|| manager.session_count() == 1).await;
+
+    let manager_clone = manager.clone();
+    let waiter =
+        tokio::spawn(async move { manager_clone.dispatch_turn(tool_request(false)).await });
+
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    drop(turn1);
+    wait_until(|| mock.audit().ws_closed >= 1).await;
+
+    let mut turn2 = tokio::time::timeout(Duration::from_secs(1), waiter)
+        .await
+        .expect("waiter should wake promptly when slot is released")
+        .unwrap()
+        .unwrap();
+    let mut saw_event = false;
+    while let Some(event) = turn2.events.recv().await {
+        if matches!(
+            event,
+            ActorTurnEvent::TextDelta(_)
+                | ActorTurnEvent::ReasoningDelta(_)
+                | ActorTurnEvent::ToolCalls(_)
+                | ActorTurnEvent::Completed { .. }
+        ) {
+            saw_event = true;
+            break;
+        }
+    }
+    assert!(saw_event);
+    manager.shutdown().await;
+}
+
+#[tokio::test]
+async fn f01_concurrent_preemption_handles_multiple_waiters_cleanly() {
+    let gw = Gateway::configure(Scenario::Simple, "conc-acct", |config| {
+        config.max_devices_per_account = 2;
+        config.device_acquire_wait_ms = 2_000;
+    })
+    .await;
+
+    for index in 0..2 {
+        let resp = gw
+            .client
+            .post(gw.url("/v1/responses"))
+            .header("session_id", format!("seed-{index}"))
+            .json(&json!({
+                "model": "glm-5.3",
+                "input": format!("seed {index}"),
+                "stream": false
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 200);
+    }
+
+    let mut set = tokio::task::JoinSet::new();
+    for index in 0..4 {
+        let client = gw.client.clone();
+        let url = gw.url("/v1/responses");
+        set.spawn(async move {
+            let resp = client
+                .post(url)
+                .header("session_id", format!("concurrent-{index}"))
+                .json(&json!({
+                    "model": "glm-5.3",
+                    "input": format!("concurrent {index}"),
+                    "stream": false
+                }))
+                .send()
+                .await
+                .unwrap();
+            resp.status().as_u16()
+        });
+    }
+    while let Some(res) = set.join_next().await {
+        assert_eq!(res.unwrap(), 200);
+    }
+    gw.server.shutdown().await.unwrap();
 }

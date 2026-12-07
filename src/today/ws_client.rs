@@ -24,6 +24,8 @@ use super::{
     http_client::{HttpErrorKind, TodayHttpClient, TodayHttpError, WsTicket, string_from},
 };
 
+const MAX_WS_FRAME_BYTES: usize = 4 * 1024 * 1024;
+
 pub struct InvocationRequest {
     pub origin_id: String,
     pub seq: Option<u64>,
@@ -584,6 +586,14 @@ impl TodayWsClient {
         loop {
             match socket.next().await {
                 Some(Ok(Message::Text(text))) => {
+                    if text.len() > MAX_WS_FRAME_BYTES {
+                        tracing::warn!(
+                            bytes = text.len(),
+                            limit = MAX_WS_FRAME_BYTES,
+                            "dropped oversized Today WebSocket handshake frame"
+                        );
+                        continue;
+                    }
                     if let Ok(frame) = serde_json::from_str::<Value>(&text) {
                         if frame["type"] == "cloud.hello_ack" {
                             if frame["success"] == false || frame["payload"]["success"] == false {
@@ -659,6 +669,14 @@ impl TodayWsClient {
                 while let Some(Ok(frame)) = source.next().await {
                     match frame {
                         Message::Text(text) => {
+                            if text.len() > MAX_WS_FRAME_BYTES {
+                                tracing::warn!(
+                                    bytes = text.len(),
+                                    limit = MAX_WS_FRAME_BYTES,
+                                    "dropped oversized Today WebSocket frame"
+                                );
+                                continue;
+                            }
                             if let Ok(frame) = serde_json::from_str::<Value>(&text) {
                                 if let Some(receipt) = build_event_push_receipt(&frame) {
                                     let _ = receipt_tx.try_send(receipt);

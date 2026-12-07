@@ -7,7 +7,7 @@ use chrono::{SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
-use tokio::sync::{Mutex as AsyncMutex, oneshot};
+use tokio::sync::{Mutex as AsyncMutex, Notify, futures::Notified, oneshot};
 
 use crate::{
     bridge::tool_mapper::ToolMapper,
@@ -39,6 +39,7 @@ struct PoolInner {
     http: TodayHttpClient,
     max_slots: usize,
     tasks: BackgroundTasks,
+    slot_released: Notify,
 }
 
 #[derive(Clone)]
@@ -93,6 +94,7 @@ impl DevicePool {
             http,
             max_slots,
             tasks: BackgroundTasks::default(),
+            slot_released: Notify::new(),
         })))
     }
 
@@ -116,11 +118,25 @@ impl DevicePool {
     pub fn remove_account(&self, account_id: &str) -> Result<(), TodayHttpError> {
         let mut devices = self.0.devices.lock().unwrap();
         let removed = devices.slots.remove(account_id).is_some();
+        let before = devices.leased.len();
         devices.leased.retain(|(id, _)| id != account_id);
+        let released = devices.leased.len() < before;
         if removed {
             self.0.store.save(&devices.slots).map_err(storage_error)?;
         }
+        drop(devices);
+        if released {
+            self.0.slot_released.notify_waiters();
+        }
         Ok(())
+    }
+
+    pub fn slot_notified(&self) -> Notified<'_> {
+        self.0.slot_released.notified()
+    }
+
+    pub fn notify_slot_available(&self) {
+        self.0.slot_released.notify_waiters();
     }
 
     pub(super) async fn shutdown(&self) {
@@ -133,6 +149,19 @@ impl DevicePool {
         jwt: &str,
         tools_hash: &str,
     ) -> Result<DeviceLease, TodayHttpError> {
+        self.try_acquire(account_id, jwt, tools_hash)
+            .await?
+            .ok_or_else(|| {
+                TodayHttpError::new(HttpErrorKind::Unavailable, "no free connector device slot")
+            })
+    }
+
+    pub async fn try_acquire(
+        &self,
+        account_id: &str,
+        jwt: &str,
+        tools_hash: &str,
+    ) -> Result<Option<DeviceLease>, TodayHttpError> {
         let (index, id) = {
             let mut devices = self.0.devices.lock().unwrap();
             let slots = devices
@@ -140,7 +169,7 @@ impl DevicePool {
                 .get(account_id)
                 .map(Vec::as_slice)
                 .unwrap_or_default();
-            let index = (0..self.0.max_slots)
+            let Some(index) = (0..self.0.max_slots)
                 .filter(|index| !devices.leased.contains(&(account_id.to_owned(), *index)))
                 .min_by_key(|index| {
                     let slot = slots.get(*index);
@@ -151,9 +180,9 @@ impl DevicePool {
                     };
                     (preference, *index)
                 })
-                .ok_or_else(|| {
-                    TodayHttpError::new(HttpErrorKind::Unavailable, "no free connector device slot")
-                })?;
+            else {
+                return Ok(None);
+            };
             let id = slots.get(index).and_then(|slot| slot.id.clone());
             devices.leased.insert((account_id.to_owned(), index));
             (index, id)
@@ -188,7 +217,7 @@ impl DevicePool {
             })?;
             lease.device_id = id;
         }
-        Ok(lease)
+        Ok(Some(lease))
     }
 }
 
@@ -301,5 +330,6 @@ impl Drop for LeaseReservation {
             .unwrap()
             .leased
             .remove(&(self.account_id.clone(), self.index));
+        self.pool.0.slot_released.notify_waiters();
     }
 }

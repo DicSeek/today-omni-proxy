@@ -1,4 +1,4 @@
-use std::{collections::HashMap, convert::Infallible};
+use std::{collections::HashMap, convert::Infallible, time::Duration};
 
 use axum::{
     Json,
@@ -26,6 +26,7 @@ pub(super) struct ApiError {
     kind: &'static str,
     code: &'static str,
     message: &'static str,
+    retry_after: Option<Duration>,
 }
 
 impl ApiError {
@@ -40,7 +41,13 @@ impl ApiError {
             kind,
             code,
             message,
+            retry_after: None,
         }
+    }
+
+    pub fn with_retry_after(mut self, retry_after: Option<Duration>) -> Self {
+        self.retry_after = retry_after;
+        self
     }
 
     pub fn invalid(message: &'static str) -> Self {
@@ -68,7 +75,14 @@ impl ApiError {
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
-        (self.status, Json(json!({"error": self.detail()}))).into_response()
+        let mut response = (self.status, Json(json!({"error": self.detail()}))).into_response();
+        if let Some(delay) = self.retry_after {
+            let secs = delay.as_secs().max(1);
+            if let Ok(value) = HeaderValue::from_str(&secs.to_string()) {
+                response.headers_mut().insert(header::RETRY_AFTER, value);
+            }
+        }
+        response
     }
 }
 
@@ -123,7 +137,8 @@ impl From<TodayHttpError> for ApiError {
                     "server_error",
                     "today_unavailable",
                     "Today account or session is unavailable",
-                ),
+                )
+                .with_retry_after(error.retry_after),
             },
             _ => Self::upstream(),
         }

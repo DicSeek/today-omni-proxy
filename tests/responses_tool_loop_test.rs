@@ -503,14 +503,11 @@ async fn disconnecting_http_keeps_the_actor_alive_until_server_shutdown() {
         .await;
     assert!(response.chunk().await.unwrap().is_some());
     drop(response);
-    wait_until(|| gateway.mock.audit().progress.len() >= 2).await;
-    assert_eq!(gateway.mock.audit().ws_closed, 0);
-    assert_eq!(gateway.manager.session_count(), 1);
-    assert!(gateway.manager.devices().snapshots("fixture-account")[0].leased);
-    gateway.server.shutdown().await.unwrap();
-    assert_eq!(gateway.manager.session_count(), 0);
+    wait_until(|| gateway.manager.session_count() == 0 && gateway.mock.audit().ws_closed == 1)
+        .await;
     assert!(!gateway.manager.devices().snapshots("fixture-account")[0].leased);
-    wait_until(|| gateway.mock.audit().ws_closed == 1).await;
+    assert!(gateway.mock.audit().progress.is_empty());
+    gateway.server.shutdown().await.unwrap();
 }
 
 #[tokio::test]
