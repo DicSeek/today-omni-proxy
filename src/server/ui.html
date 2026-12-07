@@ -581,6 +581,9 @@
         } else if (status === 'cooldown') {
           badge.className += 'warn';
           badge.textContent = '冷却中';
+        } else if (status === 'quarantined') {
+          badge.className += 'err';
+          badge.textContent = '已隔离';
         } else {
           badge.className += 'err';
           badge.textContent = '凭据过期';

@@ -279,6 +279,20 @@ pub fn jwt_expiry(jwt: &str) -> Option<DateTime<Utc>> {
     parse_expiry(&value["exp"])
 }
 
+pub fn jwt_subject(jwt: &str) -> Option<String> {
+    let payload = jwt.split('.').nth(1)?;
+    let bytes = URL_SAFE_NO_PAD.decode(payload.trim_end_matches('=')).ok()?;
+    let value: Value = serde_json::from_slice(&bytes).ok()?;
+    ["sub", "userId", "uid", "user_id"].iter().find_map(|key| {
+        value
+            .get(*key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    })
+}
+
 pub fn import_desktop_credentials() -> Result<VerifiedCredentials, TodayHttpError> {
     #[cfg(windows)]
     {

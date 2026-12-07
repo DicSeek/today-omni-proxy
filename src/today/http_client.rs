@@ -199,7 +199,7 @@ impl DeviceRegistration {
     }
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase", tag = "type")]
 pub enum MessagePart {
     #[serde(rename = "text")]
@@ -211,6 +211,7 @@ pub enum MessagePart {
     },
 }
 
+#[derive(Clone)]
 pub struct SendMessage {
     pub client_message_id: String,
     pub conversation_id: Option<String>,
@@ -690,29 +691,35 @@ fn is_option_unavailable(item: &Value) -> bool {
 }
 
 fn filter_model_options(items: &[Value]) -> Vec<Value> {
-    let filtered: Vec<Value> = items
+    items
         .iter()
         .filter(|item| !is_option_unavailable(item))
         .cloned()
-        .collect();
-    if filtered.is_empty() && !items.is_empty() {
-        items.to_vec()
-    } else {
-        filtered
-    }
+        .collect()
 }
 
 fn parse_model_options(status: &Value) -> (Vec<Value>, Option<String>) {
     if let Some(model_options) = status.get("modelOptions").and_then(Value::as_object) {
+        let raw_options = model_options.get("options").and_then(Value::as_array);
         let selected = model_options
             .get("selectedOptionId")
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty())
+            .filter(|selected_id| {
+                raw_options.is_none_or(|items| {
+                    !items.iter().any(|item| {
+                        is_option_unavailable(item)
+                            && ["id", "optionId", "modelId"].iter().any(|field| {
+                                item.get(*field)
+                                    .and_then(Value::as_str)
+                                    .is_some_and(|id| id.trim() == *selected_id)
+                            })
+                    })
+                })
+            })
             .map(str::to_owned);
-        let models = model_options
-            .get("options")
-            .and_then(Value::as_array)
+        let models = raw_options
             .map(|items| filter_model_options(items))
             .unwrap_or_default();
         return (models, selected);
@@ -1096,7 +1103,7 @@ mod tests {
     }
 
     #[test]
-    fn parse_pricing_status_falls_back_when_all_options_unavailable() {
+    fn parse_pricing_status_excludes_all_unavailable_options() {
         let payload = json!({
             "data": {
                 "status": {
@@ -1112,6 +1119,6 @@ mod tests {
         });
         let parsed = parse_pricing_status(&payload).unwrap();
         assert!((parsed.usage.progress - 1.0).abs() < 1e-9);
-        assert_eq!(parsed.models.len(), 2);
+        assert!(parsed.models.is_empty());
     }
 }

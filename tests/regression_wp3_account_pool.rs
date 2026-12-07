@@ -49,7 +49,6 @@ fn message(id: &str) -> SendMessage {
 }
 
 #[test]
-#[ignore = "pending WP3: F04"]
 fn f04_concurrent_account_pool_instances_do_not_overwrite_each_other() {
     let dir = tempfile::tempdir().unwrap();
     let config = GatewayConfig {
@@ -70,7 +69,6 @@ fn f04_concurrent_account_pool_instances_do_not_overwrite_each_other() {
 }
 
 #[test]
-#[ignore = "pending WP3: F05"]
 fn f05_duplicate_upstream_user_identity_is_rejected_or_merged() {
     let dir = tempfile::tempdir().unwrap();
     let config = GatewayConfig {
@@ -102,7 +100,6 @@ fn f05_duplicate_upstream_user_identity_is_rejected_or_merged() {
 }
 
 #[tokio::test]
-#[ignore = "pending WP3: F06"]
 async fn f06_401_triggers_single_flight_refresh_once_then_deactivates_and_403_quarantines() {
     let exchanges = Arc::new(AtomicUsize::new(0));
     let posts = Arc::new(AtomicUsize::new(0));
@@ -172,9 +169,12 @@ async fn f06_401_triggers_single_flight_refresh_once_then_deactivates_and_403_qu
     let result = pool
         .run_with_model_lock("revoked", "glm-5.3", {
             let http = http.clone();
-            move |jwt| async move {
-                http.send_message(&jwt, "synthetic-device", &message("0"))
-                    .await
+            move |jwt| {
+                let http = http.clone();
+                async move {
+                    http.send_message(&jwt, "synthetic-device", &message("0"))
+                        .await
+                }
             }
         })
         .await;
@@ -191,9 +191,15 @@ async fn f06_401_triggers_single_flight_refresh_once_then_deactivates_and_403_qu
 
     add(&pool, "forbidden", "forbidden-synthetic", 3_600);
     let forbidden_res = pool
-        .run_with_model_lock("forbidden", "glm-5.3", move |jwt| async move {
-            http.send_message(&jwt, "synthetic-device", &message("f"))
-                .await
+        .run_with_model_lock("forbidden", "glm-5.3", {
+            let http = http.clone();
+            move |jwt| {
+                let http = http.clone();
+                async move {
+                    http.send_message(&jwt, "synthetic-device", &message("f"))
+                        .await
+                }
+            }
         })
         .await;
     assert_eq!(
@@ -212,7 +218,6 @@ async fn f06_401_triggers_single_flight_refresh_once_then_deactivates_and_403_qu
 }
 
 #[tokio::test]
-#[ignore = "pending WP3: F12"]
 async fn f12_concurrent_catalog_refreshes_coalesce_to_single_pricing_get() {
     let reads = Arc::new(AtomicUsize::new(0));
     let reader = reads.clone();
@@ -283,9 +288,12 @@ async fn cooldown_429_respects_retry_after_with_zero_upstream_requests() {
     let first = pool
         .run_with_model_lock("limited", "glm-5.3", {
             let http = http.clone();
-            move |jwt| async move {
-                http.send_message(&jwt, "synthetic-device", &message("0"))
-                    .await
+            move |jwt| {
+                let http = http.clone();
+                async move {
+                    http.send_message(&jwt, "synthetic-device", &message("0"))
+                        .await
+                }
             }
         })
         .await;
@@ -297,9 +305,12 @@ async fn cooldown_429_respects_retry_after_with_zero_upstream_requests() {
     assert!(pool.select_account("model.glm-5.3", None).is_none());
 
     let second = pool
-        .run_with_model_lock("limited", "glm-5.3", move |jwt| async move {
-            http.send_message(&jwt, "synthetic-device", &message("1"))
-                .await
+        .run_with_model_lock("limited", "glm-5.3", move |jwt| {
+            let http = http.clone();
+            async move {
+                http.send_message(&jwt, "synthetic-device", &message("1"))
+                    .await
+            }
         })
         .await;
     assert!(second.is_err());
@@ -308,7 +319,6 @@ async fn cooldown_429_respects_retry_after_with_zero_upstream_requests() {
 }
 
 #[tokio::test]
-#[ignore = "pending WP3: disabled model"]
 async fn disabled_model_is_not_relisted_in_empty_candidate_fallback() {
     let mock = MockToday::start(Faults {
         pricing_override: Some(json!({
@@ -341,4 +351,118 @@ async fn disabled_model_is_not_relisted_in_empty_candidate_fallback() {
         selected.is_none(),
         "disabled/exhausted account must not be selected: {selected:?}"
     );
+}
+
+#[test]
+fn f04_hot_reload_syncs_external_upsert_and_remove() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = GatewayConfig {
+        data_dir: dir.path().into(),
+        ..GatewayConfig::default()
+    };
+    let serve_pool = AccountPool::open(&config, StorageMode::Plain).unwrap();
+    let cli_pool = AccountPool::open(&config, StorageMode::Plain).unwrap();
+
+    add(&serve_pool, "existing", "cookie-existing", 3_600);
+    add(&cli_pool, "cli-added", "cookie-cli", 3_600);
+
+    assert!(serve_pool.reload_from_disk().unwrap());
+    let ids: Vec<_> = serve_pool
+        .snapshots()
+        .into_iter()
+        .map(|a| a.account_id)
+        .collect();
+    assert_eq!(ids, vec!["cli-added", "existing"]);
+
+    cli_pool.remove_account("existing").unwrap();
+    assert!(serve_pool.reload_from_disk().unwrap());
+    let ids_after: Vec<_> = serve_pool
+        .snapshots()
+        .into_iter()
+        .map(|a| a.account_id)
+        .collect();
+    assert_eq!(ids_after, vec!["cli-added"]);
+}
+
+#[tokio::test]
+async fn f06_quarantined_status_and_redacted_reason_visible_in_health_and_ui() {
+    let app = Router::new()
+        .route(
+            "/v1/pricing/model-option",
+            put(|| async { StatusCode::NO_CONTENT }),
+        )
+        .route(
+            "/v1/messages",
+            post(|| async {
+                (
+                    StatusCode::FORBIDDEN,
+                    Json(json!({ "error": { "message": "account banned for seed-quarantined-acct" } })),
+                )
+            }),
+        );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let mock_server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let dir = tempfile::tempdir().unwrap();
+    let config = GatewayConfig {
+        data_dir: dir.path().into(),
+        auth_base_url: format!("http://{address}"),
+        api_base_url: format!("http://{address}"),
+        ..GatewayConfig::default()
+    };
+    let manager = today_codex_gateway::today::session_actor::SessionManager::open(
+        config.clone(),
+        StorageMode::Plain,
+    )
+    .unwrap();
+    MockToday::add_account(&manager, "quarantined-acct", 3_600);
+    let http = TodayHttpClient::new(&config).unwrap();
+    let res = manager
+        .accounts()
+        .run_with_model_lock("quarantined-acct", "glm-5.3", move |jwt| {
+            let http = http.clone();
+            async move {
+                http.send_message(&jwt, "synthetic-device", &message("f"))
+                    .await
+            }
+        })
+        .await;
+    assert_eq!(res.err().unwrap().status, Some(StatusCode::FORBIDDEN));
+
+    let server = today_codex_gateway::server::start_test_server(
+        today_codex_gateway::server::GatewayState::new(config, manager),
+    )
+    .await
+    .unwrap();
+    let client = reqwest::Client::new();
+    let health: serde_json::Value = client
+        .get(format!("http://{}/health", server.address))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let health_acct = &health["accounts"][0];
+    assert_eq!(health_acct["status"], "quarantined");
+    let health_reason = health_acct["status_reason"].as_str().unwrap();
+    assert!(!health_reason.contains("seed-quarantined-acct"));
+    assert_eq!(health_reason, "[REDACTED]");
+
+    let ui_status: serde_json::Value = client
+        .get(format!("http://{}/ui/api/status", server.address))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let ui_acct = &ui_status["accounts"][0];
+    assert_eq!(ui_acct["status"], "quarantined");
+    let ui_reason = ui_acct["status_reason"].as_str().unwrap();
+    assert!(!ui_reason.contains("seed-quarantined-acct"));
+    assert_eq!(ui_reason, "[REDACTED]");
+
+    server.shutdown().await.unwrap();
+    mock_server.abort();
 }

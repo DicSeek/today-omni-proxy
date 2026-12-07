@@ -130,6 +130,7 @@ async fn health(State(state): State<GatewayState>) -> Json<Value> {
             json!({
                 "account_id": state.public_text(&account.account_id),
                 "status": account.status,
+                "status_reason": account.status_reason.as_deref().map(|reason| state.public_text(reason)),
                 "active_model_id": account.active_model_id.as_deref().map(|id| state.public_text(id)),
                 "usage_progress": account.usage_progress,
                 "device_count": devices.len(),

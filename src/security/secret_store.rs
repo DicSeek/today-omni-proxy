@@ -2,15 +2,22 @@ use std::{
     fs::{self, OpenOptions},
     io::{self, Write},
     path::{Path, PathBuf},
+    thread,
+    time::{Duration, SystemTime},
 };
 
 #[cfg(windows)]
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use super::redact::redact_text;
+
+const LOCK_TIMEOUT: Duration = Duration::from_secs(10);
+const LOCK_RETRY_INTERVAL: Duration = Duration::from_millis(10);
+const STALE_LOCK_AGE: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum StorageMode {
@@ -38,6 +45,23 @@ impl From<io::Error> for SecretStoreError {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FileFingerprint {
+    pub len: u64,
+    pub modified: Option<SystemTime>,
+    pub sha256: [u8; 32],
+}
+
+pub struct FileLockGuard {
+    lock_path: PathBuf,
+}
+
+impl Drop for FileLockGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.lock_path);
+    }
+}
+
 #[derive(Clone)]
 pub struct SecretStore {
     path: PathBuf,
@@ -50,6 +74,75 @@ impl SecretStore {
             path: path.into(),
             mode,
         }
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn lock(&self) -> Result<FileLockGuard, SecretStoreError> {
+        let parent = self
+            .path
+            .parent()
+            .filter(|path| !path.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        fs::create_dir_all(parent)?;
+        let file_name = self
+            .path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("store");
+        let lock_path = parent.join(format!("{file_name}.lock"));
+        let deadline = std::time::Instant::now() + LOCK_TIMEOUT;
+        loop {
+            match OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&lock_path)
+            {
+                Ok(mut file) => {
+                    let _ = writeln!(file, "{}", std::process::id());
+                    return Ok(FileLockGuard { lock_path });
+                }
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                    if let Ok(meta) = fs::metadata(&lock_path)
+                        && let Ok(modified) = meta.modified()
+                        && let Ok(age) = SystemTime::now().duration_since(modified)
+                        && age >= STALE_LOCK_AGE
+                    {
+                        let _ = fs::remove_file(&lock_path);
+                        continue;
+                    }
+                    if std::time::Instant::now() >= deadline {
+                        return Err(SecretStoreError::Io(format!(
+                            "timed out waiting for lock {}",
+                            redact_text(&lock_path.display().to_string())
+                        )));
+                    }
+                    thread::sleep(LOCK_RETRY_INTERVAL);
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
+    }
+
+    pub fn fingerprint(&self) -> Result<Option<FileFingerprint>, SecretStoreError> {
+        let meta = match fs::metadata(&self.path) {
+            Ok(meta) => meta,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        let bytes = match fs::read(&self.path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        let sha256: [u8; 32] = Sha256::digest(&bytes).into();
+        Ok(Some(FileFingerprint {
+            len: meta.len(),
+            modified: meta.modified().ok(),
+            sha256,
+        }))
     }
 
     pub fn load<T: DeserializeOwned>(&self) -> Result<Option<T>, SecretStoreError> {

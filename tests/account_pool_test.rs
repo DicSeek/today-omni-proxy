@@ -44,9 +44,12 @@ async fn model_switch_and_post_are_atomic_per_account() {
         let http = http.clone();
         requests.push(tokio::spawn(async move {
             accounts
-                .run_with_model_lock("a", model, move |jwt| async move {
-                    http.send_message(&jwt, "test-device", &post(&index.to_string(), model))
-                        .await
+                .run_with_model_lock("a", model, move |jwt| {
+                    let http = http.clone();
+                    async move {
+                        http.send_message(&jwt, "test-device", &post(&index.to_string(), model))
+                            .await
+                    }
                 })
                 .await
                 .unwrap();
@@ -90,9 +93,12 @@ async fn cancelling_the_waiter_keeps_the_model_locked_until_post_finishes() {
         let http = http.clone();
         tokio::spawn(async move {
             accounts
-                .run_with_model_lock("a", "glm-5.3", move |jwt| async move {
-                    http.send_message(&jwt, "test-device", &post("1", "one"))
-                        .await
+                .run_with_model_lock("a", "glm-5.3", move |jwt| {
+                    let http = http.clone();
+                    async move {
+                        http.send_message(&jwt, "test-device", &post("1", "one"))
+                            .await
+                    }
                 })
                 .await
         })
@@ -112,9 +118,12 @@ async fn cancelling_the_waiter_keeps_the_model_locked_until_post_finishes() {
     first.abort();
     manager
         .accounts()
-        .run_with_model_lock("a", "deepseek-v4.1-flash", move |jwt| async move {
-            http.send_message(&jwt, "test-device", &post("2", "two"))
-                .await
+        .run_with_model_lock("a", "deepseek-v4.1-flash", move |jwt| {
+            let http = http.clone();
+            async move {
+                http.send_message(&jwt, "test-device", &post("2", "two"))
+                    .await
+            }
         })
         .await
         .unwrap();

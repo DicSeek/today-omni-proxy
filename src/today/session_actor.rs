@@ -1179,9 +1179,15 @@ impl TodaySessionActor {
             let device_id = device.to_owned();
             let attempt = self
                 .accounts
-                .run_with_model_lock(account, &self.model, move |jwt| async move {
-                    let _pin = pin;
-                    http.send_message(&jwt, &device_id, &message).await
+                .run_with_model_lock(account, &self.model, move |jwt| {
+                    let pin = pin.clone();
+                    let http = http.clone();
+                    let device_id = device_id.clone();
+                    let message = message.clone();
+                    async move {
+                        let _pin = pin;
+                        http.send_message(&jwt, &device_id, &message).await
+                    }
                 })
                 .await;
             match attempt {
@@ -1221,16 +1227,26 @@ impl TodaySessionActor {
         }];
         if let Some(attachment) = &prompt.attachment {
             let jwt = self.accounts.jwt(account).await?;
-            let file_ref = self
-                .http
-                .upload_file(&jwt, device, attachment)
-                .await
-                .map_err(|error| {
-                    self.accounts
-                        .record_request_error(account, &error)
-                        .err()
-                        .unwrap_or(error)
-                })?;
+            let file_ref = match self.http.upload_file(&jwt, device, attachment).await {
+                Ok(file_ref) => file_ref,
+                Err(error) if error.status == Some(StatusCode::UNAUTHORIZED) => {
+                    let new_jwt = self.accounts.refresh_on_unauthorized(account, &jwt).await?;
+                    self.http
+                        .upload_file(&new_jwt, device, attachment)
+                        .await
+                        .inspect_err(|error2| {
+                            if error2.status == Some(StatusCode::UNAUTHORIZED) {
+                                let _ = self.accounts.mark_auth_expired(account, error2);
+                            } else {
+                                let _ = self.accounts.record_request_error(account, error2);
+                            }
+                        })?
+                }
+                Err(error) => {
+                    self.accounts.record_request_error(account, &error)?;
+                    return Err(error);
+                }
+            };
             parts.push(MessagePart::File { file_ref });
         }
         Ok(parts)

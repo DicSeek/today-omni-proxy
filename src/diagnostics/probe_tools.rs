@@ -170,9 +170,15 @@ async fn probe(
     let pin = lease.pin();
     let device_id = lease.device_id().to_owned();
     let receipt = accounts
-        .run_with_model_lock(&account_id, &model, move |jwt| async move {
-            let _pin = pin;
-            http.send_message(&jwt, &device_id, &request).await
+        .run_with_model_lock(&account_id, &model, move |jwt| {
+            let pin = pin.clone();
+            let http = http.clone();
+            let device_id = device_id.clone();
+            let request = request.clone();
+            async move {
+                let _pin = pin;
+                http.send_message(&jwt, &device_id, &request).await
+            }
         })
         .await?;
     progress.complete(ProbeStage::InvocationRequest);

@@ -269,6 +269,7 @@ fn account_summary(state: &GatewayState, account: &AccountSnapshot) -> Value {
         "id": id,
         "label": id,
         "status": account.status,
+        "status_reason": account.status_reason.as_deref().map(|r| state.public_text(r)),
         "active_model": account.active_model_id.as_deref().map(|m| state.public_text(m)),
         "jwt_expires_at": account.jwt_expires_at,
         "quota_plan": account.quota_plan.as_deref().map(|p| state.public_text(p)),
@@ -417,12 +418,12 @@ async fn verify_otp(
         .accounts()
         .upsert_account(label.clone(), verified.session_cookie, Some(jwt))
         .map_err(|e| {
-            UiError::from_state(
-                &state,
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "save_account_failed",
-                &e.to_string(),
-            )
+            let status = if e.kind == HttpErrorKind::Configuration {
+                StatusCode::CONFLICT
+            } else {
+                StatusCode::INTERNAL_SERVER_ERROR
+            };
+            UiError::from_state(&state, status, "save_account_failed", &e.to_string())
         })?;
     let _ = tokio::time::timeout(
         Duration::from_secs(5),
@@ -479,12 +480,12 @@ async fn import_cookie(
         .accounts()
         .upsert_account(label.clone(), cookie, Some(jwt))
         .map_err(|e| {
-            UiError::from_state(
-                &state,
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "save_account_failed",
-                &e.to_string(),
-            )
+            let status = if e.kind == HttpErrorKind::Configuration {
+                StatusCode::CONFLICT
+            } else {
+                StatusCode::INTERNAL_SERVER_ERROR
+            };
+            UiError::from_state(&state, status, "save_account_failed", &e.to_string())
         })?;
     let _ = tokio::time::timeout(
         Duration::from_secs(5),
@@ -551,12 +552,12 @@ async fn import_desktop(
         .accounts()
         .upsert_account(label.clone(), verified.session_cookie, Some(jwt))
         .map_err(|e| {
-            UiError::from_state(
-                &state,
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "save_account_failed",
-                &e.to_string(),
-            )
+            let status = if e.kind == HttpErrorKind::Configuration {
+                StatusCode::CONFLICT
+            } else {
+                StatusCode::INTERNAL_SERVER_ERROR
+            };
+            UiError::from_state(&state, status, "save_account_failed", &e.to_string())
         })?;
     let _ = tokio::time::timeout(
         Duration::from_secs(5),
