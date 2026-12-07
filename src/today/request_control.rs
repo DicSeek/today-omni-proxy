@@ -1,0 +1,304 @@
+//! One governor shared by all auth, API and WS clients in a gateway instance.
+use super::http_client::{HttpErrorKind, TodayHttpError};
+use crate::config::GatewayConfig;
+use reqwest::StatusCode;
+use std::{
+    collections::{HashMap, VecDeque},
+    sync::{Arc, Mutex, OnceLock, Weak},
+    time::Duration,
+};
+use tokio::{
+    sync::{Mutex as AsyncMutex, OwnedSemaphorePermit, Semaphore},
+    time::Instant,
+};
+
+pub(crate) struct RequestControl {
+    permits: Arc<Semaphore>,
+    state: Mutex<State>,
+    admission: AsyncMutex<()>,
+    interval: Duration,
+    jitter_ms: u64,
+    tpm: u64,
+    jwt_accounts: Mutex<HashMap<String, String>>,
+    account_clients: Mutex<HashMap<String, (reqwest::Client, Arc<reqwest::cookie::Jar>)>>,
+    otp: Mutex<(HashMap<String, Instant>, Option<Instant>)>,
+}
+
+struct State {
+    next_request: Instant,
+    failures: u8,
+    open_until: Option<Instant>,
+    tokens: VecDeque<(Instant, u64)>,
+}
+
+impl RequestControl {
+    pub(crate) fn shared(config: &GatewayConfig) -> Arc<Self> {
+        static REGISTRY: OnceLock<Mutex<HashMap<String, Weak<RequestControl>>>> = OnceLock::new();
+        let key = format!(
+            "{}|{}|{}",
+            config.api_base_url, config.auth_base_url, config.ws_base_url
+        );
+        let mut registry = REGISTRY.get_or_init(Mutex::default).lock().unwrap();
+        registry.retain(|_, value| value.strong_count() > 0);
+        if let Some(control) = registry.get(&key).and_then(Weak::upgrade) {
+            return control;
+        }
+        let control = Arc::new(Self {
+            permits: Arc::new(Semaphore::new(config.upstream_max_concurrent)),
+            state: Mutex::new(State {
+                next_request: Instant::now(),
+                failures: 0,
+                open_until: None,
+                tokens: VecDeque::new(),
+            }),
+            admission: AsyncMutex::new(()),
+            interval: Duration::from_secs_f64(
+                (60.0 / config.upstream_rpm as f64).max(1.0 / config.upstream_qps as f64),
+            ),
+            jitter_ms: config.upstream_jitter_ms,
+            tpm: config.upstream_tpm,
+            jwt_accounts: Mutex::default(),
+            account_clients: Mutex::default(),
+            otp: Mutex::default(),
+        });
+        registry.insert(key, Arc::downgrade(&control));
+        control
+    }
+
+    pub(crate) fn bind_jwt(&self, jwt: &str, account: &str) {
+        use sha2::{Digest, Sha256};
+        self.jwt_accounts.lock().unwrap().insert(
+            hex::encode(Sha256::digest(jwt.as_bytes())),
+            account.to_owned(),
+        );
+    }
+
+    pub(crate) fn unbind_account(&self, account: &str) {
+        self.jwt_accounts
+            .lock()
+            .unwrap()
+            .retain(|_, bound| bound != account);
+        self.account_clients.lock().unwrap().remove(account);
+    }
+
+    pub(crate) fn client_for_account(
+        &self,
+        config: &GatewayConfig,
+        account: &str,
+    ) -> Result<reqwest::Client, TodayHttpError> {
+        let mut clients = self.account_clients.lock().unwrap();
+        if let Some(client) = clients.get(account) {
+            return Ok(client.0.clone());
+        }
+        let proxy = config
+            .account_proxies
+            .get(account)
+            .map(String::as_str)
+            .or(config.upstream_proxy.as_deref());
+        let jar = Arc::new(reqwest::cookie::Jar::default());
+        let client = super::http_client::build_client_with_jar(config, proxy, jar.clone())?;
+        clients.insert(account.to_owned(), (client.clone(), jar));
+        Ok(client)
+    }
+
+    pub(crate) fn cookie_jar(&self, jwt: &str) -> Option<Arc<reqwest::cookie::Jar>> {
+        let account = self.account_for_jwt(jwt)?;
+        self.account_clients
+            .lock()
+            .unwrap()
+            .get(&account)
+            .map(|(_, jar)| jar.clone())
+    }
+
+    pub(crate) fn account_for_jwt(&self, jwt: &str) -> Option<String> {
+        use sha2::{Digest, Sha256};
+        self.jwt_accounts
+            .lock()
+            .unwrap()
+            .get(&hex::encode(Sha256::digest(jwt.as_bytes())))
+            .cloned()
+    }
+
+    pub(crate) fn reserve_otp(&self, normalized_phone: &str) -> Result<(), TodayHttpError> {
+        use sha2::{Digest, Sha256};
+        let key = hex::encode(Sha256::digest(normalized_phone.as_bytes()));
+        let now = Instant::now();
+        let mut otp = self.otp.lock().unwrap();
+        otp.0.retain(|_, until| *until > now);
+        let until = otp.0.get(&key).copied().into_iter().chain(otp.1).max();
+        if let Some(until) = until.filter(|until| *until > now) {
+            let mut error =
+                TodayHttpError::new(HttpErrorKind::Unavailable, "OTP send cooldown is active");
+            error.status = Some(StatusCode::TOO_MANY_REQUESTS);
+            error.retry_after = Some(until.duration_since(now));
+            return Err(error);
+        }
+        // Reserve before I/O and keep reservations on timeout or failure.
+        otp.0.insert(key, now + Duration::from_secs(60));
+        otp.1 = Some(now + Duration::from_secs(5));
+        Ok(())
+    }
+
+    pub(crate) async fn acquire(&self) -> Result<OwnedSemaphorePermit, TodayHttpError> {
+        let permit = self.permits.clone().acquire_owned().await.map_err(|_| {
+            TodayHttpError::new(
+                HttpErrorKind::Unavailable,
+                "upstream request capacity unavailable",
+            )
+        })?;
+        // Keep admission serialized while sleeping; reservations cannot accumulate
+        // into a burst when tasks are cancelled or the runtime is stalled.
+        let _admission = self.admission.lock().await;
+        let wait = {
+            let state = self.state.lock().unwrap();
+            Self::check_circuit(&state)?;
+            state.next_request.saturating_duration_since(Instant::now())
+        };
+        let random = u128::from_le_bytes(*uuid::Uuid::new_v4().as_bytes());
+        let jitter = (random % (u128::from(self.jitter_ms) + 1)) as u64;
+        tokio::time::sleep(wait + Duration::from_millis(jitter)).await;
+        let mut state = self.state.lock().unwrap();
+        Self::check_circuit(&state)?;
+        if state.open_until.take().is_some() {
+            state.failures = 0;
+        }
+        state.next_request = Instant::now() + self.interval;
+        Ok(permit)
+    }
+
+    fn check_circuit(state: &State) -> Result<(), TodayHttpError> {
+        if let Some(until) = state.open_until.filter(|until| *until > Instant::now()) {
+            let mut error =
+                TodayHttpError::new(HttpErrorKind::Unavailable, "upstream circuit is open");
+            error.retry_after = Some(until.saturating_duration_since(Instant::now()));
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn observe(
+        &self,
+        outcome: Result<StatusCode, ()>,
+        retry_after: Option<Duration>,
+    ) {
+        let mut state = self.state.lock().unwrap();
+        match outcome {
+            Ok(
+                StatusCode::TOO_MANY_REQUESTS
+                | StatusCode::FORBIDDEN
+                | StatusCode::UNAVAILABLE_FOR_LEGAL_REASONS,
+            ) => {
+                // A shared egress must stop even if other accounts are available.
+                let delay = retry_after
+                    .unwrap_or(Duration::from_secs(60))
+                    .max(Duration::from_secs(1));
+                let until = Instant::now()
+                    .checked_add(delay)
+                    .unwrap_or_else(|| Instant::now() + Duration::from_secs(86400 * 365));
+                state.open_until = Some(
+                    state
+                        .open_until
+                        .map_or(until, |previous| previous.max(until)),
+                );
+            }
+            Err(()) => Self::failure(&mut state),
+            Ok(status) if status.is_server_error() => Self::failure(&mut state),
+            Ok(_) => state.failures = 0,
+        }
+    }
+
+    /// Conservative admission budget: UTF-8 input bytes plus a configured output
+    /// reservation. This is deliberately an upper estimate, not measured usage.
+    pub(crate) fn reserve_tokens(&self, estimate: u64) -> Result<(), TodayHttpError> {
+        let mut state = self.state.lock().unwrap();
+        Self::check_circuit(&state)?;
+        let now = Instant::now();
+        while state
+            .tokens
+            .front()
+            .is_some_and(|(at, _)| now.duration_since(*at) >= Duration::from_secs(60))
+        {
+            state.tokens.pop_front();
+        }
+        let used = state
+            .tokens
+            .iter()
+            .fold(0u64, |total, (_, count)| total.saturating_add(*count));
+        if estimate.saturating_add(used) > self.tpm {
+            let mut error = TodayHttpError::new(
+                HttpErrorKind::Unavailable,
+                "local upstream TPM budget exhausted (conservative estimate)",
+            );
+            error.status = Some(StatusCode::TOO_MANY_REQUESTS);
+            error.retry_after = Some(Duration::from_secs(60));
+            return Err(error);
+        }
+        state.tokens.push_back((now, estimate));
+        Ok(())
+    }
+
+    fn failure(state: &mut State) {
+        state.failures = state.failures.saturating_add(1);
+        if state.failures >= 5 {
+            state.open_until = Some(Instant::now() + Duration::from_secs(30));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn control() -> Arc<RequestControl> {
+        let mut config = GatewayConfig::default();
+        let suffix = uuid::Uuid::new_v4();
+        config.auth_base_url = format!("https://auth-{suffix}.example.test");
+        config.api_base_url = format!("https://api-{suffix}.example.test");
+        config.ws_base_url = format!("wss://ws-{suffix}.example.test");
+        config.upstream_rpm = 60;
+        config.upstream_qps = 60;
+        config.upstream_jitter_ms = 0;
+        RequestControl::shared(&config)
+    }
+
+    #[tokio::test]
+    async fn global_429_breaker_honors_retry_after_and_denies_queued_work() {
+        let control = control();
+        control
+            .observe(
+                Ok(StatusCode::TOO_MANY_REQUESTS),
+                Some(Duration::from_secs(17)),
+            )
+            .await;
+        let error = control.acquire().await.err().unwrap();
+        assert_eq!(error.kind, HttpErrorKind::Unavailable);
+        assert!(error.retry_after.unwrap() >= Duration::from_secs(16));
+    }
+
+    #[test]
+    fn otp_cooldown_applies_per_phone_and_across_phone_bursts() {
+        let control = control();
+        control.reserve_otp("+8613800000000").unwrap();
+        let same_phone = control.reserve_otp("+8613800000000").unwrap_err();
+        assert_eq!(same_phone.status, Some(StatusCode::TOO_MANY_REQUESTS));
+        let other_phone = control.reserve_otp("+8613900000000").unwrap_err();
+        assert_eq!(other_phone.status, Some(StatusCode::TOO_MANY_REQUESTS));
+    }
+
+    #[test]
+    fn conservative_tpm_budget_rejects_excess_input() {
+        let mut config = GatewayConfig::default();
+        let suffix = uuid::Uuid::new_v4();
+        config.auth_base_url = format!("https://auth-{suffix}.example.test");
+        config.api_base_url = format!("https://api-{suffix}.example.test");
+        config.ws_base_url = format!("wss://ws-{suffix}.example.test");
+        config.upstream_tpm = 20;
+        config.upstream_output_token_reserve = 10;
+        let control = RequestControl::shared(&config);
+        control.reserve_tokens(10).unwrap();
+        assert_eq!(
+            control.reserve_tokens(11).unwrap_err().status,
+            Some(StatusCode::TOO_MANY_REQUESTS)
+        );
+    }
+}

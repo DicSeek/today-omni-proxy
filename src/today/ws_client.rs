@@ -4,12 +4,14 @@ use futures_util::{SinkExt, StreamExt};
 use reqwest::Url;
 use serde_json::{Value, json};
 use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::TcpStream,
     sync::{mpsc, oneshot},
     task::JoinHandle,
     time::Instant,
 };
 use tokio_tungstenite::{
-    connect_async,
+    client_async_tls_with_config, connect_async,
     tungstenite::{Message, client::IntoClientRequest},
 };
 
@@ -261,7 +263,7 @@ pub enum WsEvent {
     },
     Failed {
         scope: EventScope,
-        message: String,
+        error: TodayHttpError,
     },
     Invocation(InvocationRequest),
     InvocationCancel(String),
@@ -366,15 +368,10 @@ pub fn parse_ws_event(frame: &Value) -> Option<WsEvent> {
                     );
                     Some(WsEvent::Completed { scope, usage })
                 }
-                "chat.run_failed.v2" => {
-                    let message = string_from(&data["error"], &["message"])
-                        .or_else(|| string_from(data, &["message", "error"]))
-                        .unwrap_or_else(|| "Today run failed".into());
-                    Some(WsEvent::Failed {
-                        scope,
-                        message: redact_text(&message),
-                    })
-                }
+                "chat.run_failed.v2" | "error" => Some(WsEvent::Failed {
+                    scope,
+                    error: frame_error(data),
+                }),
                 _ => {
                     tracing::debug!(
                         event_kind = %redact_text(kind),
@@ -386,14 +383,67 @@ pub fn parse_ws_event(frame: &Value) -> Option<WsEvent> {
         }
         other => {
             if other == "error" {
-                let msg = string_from(frame, &["message", "error"])
-                    .or_else(|| string_from(&frame["error"], &["message"]))
-                    .unwrap_or_else(|| "unknown error".into());
-                tracing::debug!(error = %redact_text(&msg), "received Today WS error frame");
+                return Some(WsEvent::Failed {
+                    scope: EventScope::from_value(frame),
+                    error: frame_error(frame),
+                });
             }
             None
         }
     }
+}
+
+fn frame_error(frame: &Value) -> TodayHttpError {
+    let data = frame
+        .get("payload")
+        .or_else(|| frame.get("data"))
+        .unwrap_or(frame);
+    let root = data.get("error").unwrap_or(data);
+    let mut error = TodayHttpError::new(
+        HttpErrorKind::HttpStatus,
+        &format!(
+            "Today WebSocket rejected request: {}",
+            redact_text(&root.to_string())
+                .chars()
+                .take(512)
+                .collect::<String>()
+        ),
+    );
+    let code = string_from(root, &["code", "errorCode"])
+        .or_else(|| string_from(data, &["code", "errorCode"]))
+        .unwrap_or_default()
+        .to_ascii_uppercase();
+    error.status = [root, data, frame]
+        .into_iter()
+        .find_map(|value| {
+            ["status", "statusCode", "httpStatus", "code"]
+                .into_iter()
+                .find_map(|key| {
+                    let value = value.get(key)?;
+                    let number = value.as_u64().or_else(|| value.as_str()?.parse().ok())?;
+                    u16::try_from(number)
+                        .ok()
+                        .and_then(|number| reqwest::StatusCode::from_u16(number).ok())
+                })
+        })
+        .or(match code.as_str() {
+            "RATE_LIMITED" | "RATE_LIMIT_EXCEEDED" | "TOO_MANY_REQUESTS" => {
+                Some(reqwest::StatusCode::TOO_MANY_REQUESTS)
+            }
+            "FORBIDDEN" | "ACCOUNT_BANNED" | "RESTRICTED_ACCOUNT" | "VERIFY_REQUIRED"
+            | "CAPTCHA_REQUIRED" | "CHALLENGE_REQUIRED" => Some(reqwest::StatusCode::FORBIDDEN),
+            "UNAUTHORIZED" | "AUTH_EXPIRED" => Some(reqwest::StatusCode::UNAUTHORIZED),
+            _ => None,
+        });
+    error.retry_after = [root, data, frame].into_iter().find_map(|value| {
+        value
+            .get("retryAfter")
+            .or_else(|| value.get("retry_after"))
+            .and_then(|value| value.as_u64().or_else(|| value.as_str()?.parse().ok()))
+            .map(Duration::from_secs)
+    });
+    error.enforcement = super::http_client::enforcement_signal(&root.to_string());
+    error
 }
 
 fn extract_content_text(content_obj: &Value) -> Option<String> {
@@ -534,11 +584,13 @@ struct Outgoing {
 }
 
 pub struct TodayWsClient {
+    control: std::sync::Arc<super::request_control::RequestControl>,
     send: mpsc::Sender<Outgoing>,
     events: mpsc::UnboundedReceiver<WsEvent>,
     task: JoinHandle<()>,
     data_mode: ResultDataMode,
     send_timeout: Duration,
+    output_token_reserve: u64,
 }
 
 impl TodayWsClient {
@@ -549,9 +601,22 @@ impl TodayWsClient {
         device_id: &str,
     ) -> Result<Self, TodayHttpError> {
         let limit = Duration::from_millis(config.ws_connect_timeout_ms);
-        tokio::time::timeout(limit, Self::handshake(config, http, jwt, device_id))
+        let result = tokio::time::timeout(limit, Self::handshake(config, http, jwt, device_id))
             .await
-            .map_err(|_| ws_error("Today WebSocket handshake timed out"))?
+            .map_err(|_| ws_error("Today WebSocket handshake timed out"))?;
+        if let Err(error) = &result {
+            http.control
+                .observe(
+                    if error.enforcement {
+                        Ok(reqwest::StatusCode::FORBIDDEN)
+                    } else {
+                        error.status.ok_or(())
+                    },
+                    error.retry_after,
+                )
+                .await;
+        }
+        result
     }
 
     async fn handshake(
@@ -568,12 +633,59 @@ impl TodayWsClient {
             .into_client_request()
             .map_err(|_| ws_error("invalid Today WebSocket URL"))?;
         request.headers_mut().extend(
-            constants::request_headers(&config.app_version, None, Some(device_id))
+            constants::request_headers(config, None, Some(device_id))
                 .map_err(|_| ws_error("invalid Today WebSocket headers"))?,
         );
-        let (mut socket, _) = connect_async(request)
-            .await
-            .map_err(|_| ws_error("Today WebSocket connection failed"))?;
+        let mut cookie_url = url.clone();
+        let _ = cookie_url.set_scheme(if url.scheme() == "wss" {
+            "https"
+        } else {
+            "http"
+        });
+        let jar = http.control.cookie_jar(jwt);
+        if let Some(jar) = &jar {
+            use reqwest::cookie::CookieStore;
+            if let Some(cookies) = jar.cookies(&cookie_url) {
+                let mut cookies = cookies;
+                cookies.set_sensitive(true);
+                request.headers_mut().insert("cookie", cookies);
+            }
+        }
+        let _permit = http.control.acquire().await?;
+        let connection = if let Some(proxy) = http.proxy_for_jwt(jwt) {
+            let stream = proxy_tunnel(&proxy, &url).await?;
+            client_async_tls_with_config(request, stream, None, None).await
+        } else {
+            connect_async(request).await
+        };
+        let connection = connection.map_err(|error| {
+            let mut failure = ws_error("Today WebSocket connection failed");
+            if let tokio_tungstenite::tungstenite::Error::Http(response) = error {
+                failure.kind = HttpErrorKind::HttpStatus;
+                failure.status = reqwest::StatusCode::from_u16(response.status().as_u16()).ok();
+                failure.retry_after = response
+                    .headers()
+                    .get("retry-after")
+                    .and_then(|value| value.to_str().ok())
+                    .and_then(|value| value.parse().ok())
+                    .map(Duration::from_secs);
+                if let Some(body) = response.body() {
+                    failure.enforcement =
+                        super::http_client::enforcement_signal(&String::from_utf8_lossy(body));
+                }
+            }
+            failure
+        });
+        let (mut socket, response) = connection?;
+        drop(_permit);
+        if let Some(jar) = jar {
+            for value in response.headers().get_all("set-cookie") {
+                if let Ok(value) = value.to_str() {
+                    jar.add_cookie_str(value, &cookie_url);
+                }
+            }
+        }
+        let _hello_permit = http.control.acquire().await?;
         socket
             .send(text_frame(&json!({
                 "type": "device.hello",
@@ -582,6 +694,7 @@ impl TodayWsClient {
             })))
             .await
             .map_err(|_| ws_error("Today WebSocket hello failed"))?;
+        drop(_hello_permit);
         let (event_tx, events) = mpsc::unbounded_channel();
         loop {
             match socket.next().await {
@@ -597,11 +710,15 @@ impl TodayWsClient {
                     if let Ok(frame) = serde_json::from_str::<Value>(&text) {
                         if frame["type"] == "cloud.hello_ack" {
                             if frame["success"] == false || frame["payload"]["success"] == false {
-                                return Err(ws_error("Today WebSocket hello was rejected"));
+                                return Err(frame_error(&frame));
                             }
                             break;
                         }
+                        if let Some(WsEvent::Failed { error, .. }) = parse_ws_event(&frame) {
+                            return Err(error);
+                        }
                         if let Some(receipt) = build_event_push_receipt(&frame) {
+                            let _receipt_permit = http.control.acquire().await?;
                             let _ = socket.send(text_frame(&receipt)).await;
                         }
                         let _ = emit_ws_frame(&frame, &event_tx);
@@ -621,12 +738,14 @@ impl TodayWsClient {
                 _ => {}
             }
         }
+        let _status_permit = http.control.acquire().await?;
         socket
             .send(text_frame(
                 &json!({"type": "client.status", "inChat": true}),
             ))
             .await
             .map_err(|_| ws_error("Today WebSocket client status failed"))?;
+        drop(_status_permit);
 
         let (send, mut outgoing) = mpsc::channel::<Outgoing>(32);
         let (receipt_tx, mut receipts) = mpsc::channel::<Value>(64);
@@ -635,6 +754,7 @@ impl TodayWsClient {
         let heartbeat = Duration::from_millis(config.heartbeat_interval_ms.max(1));
         let limit = Duration::from_millis(config.ws_connect_timeout_ms);
         let heartbeat_frame = json!({"type": "device.heartbeat", "deviceId": device_id});
+        let control = http.control.clone();
         let task = tokio::spawn(async move {
             let writer = async move {
                 let mut ticks = tokio::time::interval_at(Instant::now() + heartbeat, heartbeat);
@@ -651,6 +771,7 @@ impl TodayWsClient {
                         }
                         receipt = receipts.recv() => {
                             let Some(receipt) = receipt else { continue };
+                            let _permit = match control.acquire().await { Ok(permit) => permit, Err(_) => return };
                             if !tokio::time::timeout(limit, sink.send(text_frame(&receipt)))
                                 .await.is_ok_and(|result| result.is_ok()) { return; }
                         }
@@ -697,11 +818,13 @@ impl TodayWsClient {
             tokio::select! { _ = writer => {}, _ = receiver => {} }
         });
         Ok(Self {
+            control: http.control.clone(),
             send,
             events,
             task,
             data_mode: config.result_data_mode,
             send_timeout: limit,
+            output_token_reserve: config.upstream_output_token_reserve,
         })
     }
 
@@ -767,6 +890,12 @@ impl TodayWsClient {
     }
 
     async fn write(&self, value: Value) -> Result<(), TodayHttpError> {
+        if value["type"] == "invocation.result" {
+            self.control.reserve_tokens(
+                (value.to_string().len() as u64).saturating_add(self.output_token_reserve),
+            )?;
+        }
+        let _permit = self.control.acquire().await?;
         let sent = tokio::time::timeout(self.send_timeout, async {
             let (tx, rx) = oneshot::channel();
             self.send.send(Outgoing { value, sent: tx }).await.ok()?;
@@ -789,6 +918,89 @@ impl Drop for TodayWsClient {
 
 fn text_frame(value: &Value) -> Message {
     Message::Text(value.to_string().into())
+}
+
+async fn proxy_tunnel(proxy: &str, target: &Url) -> Result<TcpStream, TodayHttpError> {
+    use base64::Engine;
+    let proxy = Url::parse(proxy).map_err(|_| ws_error("invalid WebSocket proxy"))?;
+    let proxy_host = proxy
+        .host_str()
+        .ok_or_else(|| ws_error("invalid WebSocket proxy"))?
+        .trim_start_matches('[')
+        .trim_end_matches(']');
+    let target_host = target
+        .host_str()
+        .ok_or_else(|| ws_error("invalid WebSocket target"))?
+        .trim_start_matches('[')
+        .trim_end_matches(']');
+    let host = if target_host.contains(':') {
+        format!("[{target_host}]")
+    } else {
+        target_host.to_owned()
+    };
+    let authority = format!("{host}:{}", target.port_or_known_default().unwrap_or(443));
+    let mut stream = TcpStream::connect((proxy_host, proxy.port_or_known_default().unwrap_or(80)))
+        .await
+        .map_err(|_| ws_error("WebSocket proxy connection failed"))?;
+    let mut headers = format!("CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n");
+    if !proxy.username().is_empty() {
+        let credentials = format!(
+            "{}:{}",
+            decode_proxy_credential(proxy.username()),
+            decode_proxy_credential(proxy.password().unwrap_or(""))
+        );
+        headers.push_str(&format!(
+            "Proxy-Authorization: Basic {}\r\n",
+            base64::engine::general_purpose::STANDARD.encode(credentials)
+        ));
+    }
+    headers.push_str("\r\n");
+    stream
+        .write_all(headers.as_bytes())
+        .await
+        .map_err(|_| ws_error("WebSocket proxy CONNECT failed"))?;
+    let mut response = Vec::new();
+    loop {
+        let mut byte = [0u8; 1];
+        stream
+            .read_exact(&mut byte)
+            .await
+            .map_err(|_| ws_error("WebSocket proxy CONNECT failed"))?;
+        response.push(byte[0]);
+        if response.len() > 16384 {
+            return Err(ws_error("WebSocket proxy headers exceeded limit"));
+        }
+        if response.ends_with(b"\r\n\r\n") {
+            break;
+        }
+    }
+    let status = String::from_utf8_lossy(&response)
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse::<u16>().ok());
+    if status != Some(200) {
+        return Err(ws_error("WebSocket proxy refused CONNECT"));
+    }
+    Ok(stream)
+}
+
+fn decode_proxy_credential(encoded: &str) -> String {
+    let mut decoded = Vec::new();
+    let bytes = encoded.as_bytes();
+    let mut position = 0;
+    while position < bytes.len() {
+        if bytes[position] == b'%'
+            && position + 2 < bytes.len()
+            && let Ok(value) = u8::from_str_radix(&encoded[position + 1..position + 3], 16)
+        {
+            decoded.push(value);
+            position += 3;
+            continue;
+        }
+        decoded.push(bytes[position]);
+        position += 1;
+    }
+    String::from_utf8_lossy(&decoded).into_owned()
 }
 
 fn websocket_url(base: &str, ticket: WsTicket) -> Result<Url, TodayHttpError> {
@@ -933,5 +1145,77 @@ mod tests {
             _ => panic!("expected WsEvent::Message"),
         }
         assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn ws_error_event_preserves_451_and_challenge_signal() {
+        let event = parse_ws_event(&json!({
+            "type": "error",
+            "status": 451,
+            "error": {"code": "challenge_required", "message": "challenge required"}
+        }))
+        .unwrap();
+        match event {
+            WsEvent::Failed { error, .. } => {
+                assert_eq!(
+                    error.status,
+                    Some(reqwest::StatusCode::UNAVAILABLE_FOR_LEGAL_REASONS)
+                );
+                assert!(error.enforcement);
+            }
+            _ => panic!("expected a typed WS failure"),
+        }
+    }
+
+    #[test]
+    fn ws_error_event_maps_rate_limit_code_without_http_status() {
+        let event = parse_ws_event(&json!({
+            "type": "error",
+            "error": {"code": "RATE_LIMITED", "retryAfter": 12, "message": "slow down"}
+        }))
+        .unwrap();
+        match event {
+            WsEvent::Failed { error, .. } => {
+                assert_eq!(error.status, Some(reqwest::StatusCode::TOO_MANY_REQUESTS));
+                assert_eq!(error.retry_after, Some(Duration::from_secs(12)));
+            }
+            _ => panic!("expected a typed WS failure"),
+        }
+    }
+
+    #[tokio::test]
+    async fn proxy_connect_uses_target_authority_and_decoded_credentials() {
+        use base64::Engine;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_address = listener.local_addr().unwrap();
+        let proxy = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut headers = Vec::new();
+            while !headers.ends_with(b"\r\n\r\n") {
+                headers.push(socket.read_u8().await.unwrap());
+            }
+            let headers = String::from_utf8(headers).unwrap();
+            assert!(headers.starts_with("CONNECT example.test:443 HTTP/1.1\r\n"));
+            let authorization = headers
+                .lines()
+                .find_map(|line| line.strip_prefix("Proxy-Authorization: Basic "))
+                .unwrap();
+            assert_eq!(
+                base64::engine::general_purpose::STANDARD
+                    .decode(authorization)
+                    .unwrap(),
+                b"user:"
+            );
+            socket
+                .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                .await
+                .unwrap();
+        });
+        let target = Url::parse("wss://example.test/ws").unwrap();
+        let stream = proxy_tunnel(&format!("http://us%65r@{proxy_address}"), &target)
+            .await
+            .unwrap();
+        drop(stream);
+        proxy.await.unwrap();
     }
 }

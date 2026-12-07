@@ -151,7 +151,7 @@ async fn execute(command: Option<Command>) -> anyhow::Result<ExitCode> {
             serve_gateway(config, host, port, api_key, data_dir, open_ui).await?;
         }
         Command::Login { phone, code, label } => {
-            let auth = TodayAuth::new(&config)?;
+            let auth = TodayAuth::new(&config)?.for_account(&label)?;
             let phone = read_input(phone, "请输入 Today 手机号")?;
             if code.is_none() {
                 auth.send_phone_otp(&phone).await?;
@@ -164,7 +164,7 @@ async fn execute(command: Option<Command>) -> anyhow::Result<ExitCode> {
         Command::Cookie { cookie, label } => {
             let cookie =
                 parse_session_cookie_input(&read_input(cookie, "请输入 Cookie 或 session_token")?)?;
-            let auth = TodayAuth::new(&config)?;
+            let auth = TodayAuth::new(&config)?.for_account(&label)?;
             save_account(&config, &auth, label, cookie).await?;
         }
         Command::ImportDesktop {
@@ -175,7 +175,7 @@ async fn execute(command: Option<Command>) -> anyhow::Result<ExitCode> {
                 Some(dir) => import_desktop_credentials_from(dir)?,
                 None => import_desktop_credentials()?,
             };
-            let auth = TodayAuth::new(&config)?;
+            let auth = TodayAuth::new(&config)?.for_account(&label)?;
             save_account(&config, &auth, label, verified.session_cookie).await?;
         }
         Command::Status {
@@ -247,7 +247,7 @@ async fn save_account(
     label: String,
     cookie: SessionCookie,
 ) -> anyhow::Result<()> {
-    let jwt = auth.exchange_jwt(&cookie).await?;
+    let jwt = auth.for_account(&label)?.exchange_jwt(&cookie).await?;
     let accounts = AccountPool::open(config, StorageMode::Auto)?;
     accounts.upsert_account(label, cookie, Some(jwt))?;
     println!("Today 账号已保存。");

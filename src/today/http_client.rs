@@ -1,5 +1,6 @@
-use std::{fmt, time::Duration};
+use std::{fmt, sync::Arc, time::Duration};
 
+use super::request_control::RequestControl;
 use axum::http::StatusCode;
 use reqwest::{Client, Method, RequestBuilder, Response, Url, multipart};
 use serde::{Deserialize, Serialize};
@@ -29,6 +30,7 @@ pub struct TodayHttpError {
     pub kind: HttpErrorKind,
     pub status: Option<StatusCode>,
     pub retry_after: Option<Duration>,
+    pub enforcement: bool,
     message: String,
 }
 
@@ -38,6 +40,7 @@ impl TodayHttpError {
             kind,
             status: None,
             retry_after: None,
+            enforcement: false,
             message: redact_text(message),
         }
     }
@@ -77,9 +80,13 @@ impl TodayHttpError {
 
     pub(crate) async fn from_response_with_detail(operation: &str, response: Response) -> Self {
         let mut error = Self::from_response(operation, &response);
-        let Ok(body) = response.text().await else {
+        let Ok(body) = limited_body(response)
+            .await
+            .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+        else {
             return error;
         };
+        error.enforcement = enforcement_signal(&body);
         if let Some(detail) = extract_error_detail(&body) {
             let safe = redact_status_text(&detail, std::iter::empty());
             let collapsed = collapse_whitespace(&safe);
@@ -90,6 +97,34 @@ impl TodayHttpError {
         }
         error
     }
+}
+
+pub(crate) fn enforcement_signal(message: &str) -> bool {
+    let message = message.to_ascii_lowercase();
+    [
+        "captcha",
+        "cf-chl-",
+        "challenge",
+        "challenge_required",
+        "challenge required",
+        "banned",
+        "account restriction",
+        "account restricted",
+        "temporarily blocked",
+        "account banned",
+        "account is banned",
+        "account has been banned",
+        "account_banned",
+        "account suspended",
+        "account disabled",
+        "封禁",
+        "封号",
+        "账号受限",
+        "风控",
+        "人机验证",
+    ]
+    .iter()
+    .any(|signal| message.contains(signal))
 }
 
 impl fmt::Display for TodayHttpError {
@@ -113,35 +148,133 @@ impl fmt::Debug for TodayHttpError {
 impl std::error::Error for TodayHttpError {}
 
 pub(crate) fn build_client(config: &GatewayConfig) -> Result<Client, TodayHttpError> {
+    build_account_client(config, config.upstream_proxy.as_deref())
+}
+
+pub(crate) fn build_account_client(
+    config: &GatewayConfig,
+    proxy: Option<&str>,
+) -> Result<Client, TodayHttpError> {
+    build_client_with_jar(config, proxy, Arc::new(reqwest::cookie::Jar::default()))
+}
+
+pub(crate) fn build_client_with_jar(
+    config: &GatewayConfig,
+    proxy: Option<&str>,
+    jar: Arc<reqwest::cookie::Jar>,
+) -> Result<Client, TodayHttpError> {
     config
         .validate()
         .map_err(|error| TodayHttpError::new(HttpErrorKind::Configuration, &error.to_string()))?;
     crate::init_crypto_provider();
-    Client::builder()
+
+    let mut builder = Client::builder()
+        .no_proxy()
+        .cookie_provider(jar)
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_millis(config.ws_connect_timeout_ms))
-        .timeout(Duration::from_millis(config.turn_timeout_ms))
-        .build()
-        .map_err(|_| {
-            TodayHttpError::new(
-                HttpErrorKind::Configuration,
-                "cannot initialize Today HTTP client",
-            )
-        })
+        .timeout(Duration::from_millis(config.turn_timeout_ms));
+    if let Some(proxy) = proxy {
+        builder = builder.proxy(reqwest::Proxy::all(proxy).map_err(|_| {
+            TodayHttpError::new(HttpErrorKind::Configuration, "invalid upstream proxy")
+        })?);
+    }
+    builder.build().map_err(|_| {
+        TodayHttpError::new(
+            HttpErrorKind::Configuration,
+            "cannot initialize Today HTTP client",
+        )
+    })
 }
 
 pub(crate) async fn send(
     request: RequestBuilder,
     operation: &str,
+    control: &Arc<RequestControl>,
 ) -> Result<Response, TodayHttpError> {
-    request.send().await.map_err(|error| {
+    let permit = control.acquire().await?;
+    let result = request.send().await;
+    let retry_after = result
+        .as_ref()
+        .ok()
+        .and_then(|response| TodayHttpError::from_response(operation, response).retry_after);
+    control
+        .observe(
+            result.as_ref().map(|r| r.status()).map_err(|_| ()),
+            retry_after,
+        )
+        .await;
+    let mut response = result.map_err(|error| {
         let detail = if error.is_timeout() {
             "timed out"
         } else {
             "transport failed"
         };
         TodayHttpError::new(HttpErrorKind::Transport, &format!("{operation} {detail}"))
-    })
+    })?;
+    if response.status().is_client_error() || response.status().is_server_error() {
+        let error = TodayHttpError::from_response_with_detail(operation, response).await;
+        if error.enforcement {
+            control
+                .observe(Ok(StatusCode::FORBIDDEN), error.retry_after)
+                .await;
+        }
+        return Err(error);
+    }
+    let status = response.status();
+    let headers = response.headers().clone();
+    let body = limited_body(response).await?;
+    let text = String::from_utf8_lossy(&body);
+    let html = headers
+        .get("content-type")
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.contains("text/html"));
+    let enforcement = if html {
+        enforcement_signal(&text)
+    } else if let Ok(value) = serde_json::from_slice::<Value>(&body) {
+        value
+            .get("error")
+            .is_some_and(|error| enforcement_signal(&error.to_string()))
+            || value.get("success") == Some(&Value::Bool(false)) && enforcement_signal(&text)
+    } else {
+        false
+    };
+    if enforcement {
+        control.observe(Ok(StatusCode::FORBIDDEN), None).await;
+        let mut error = TodayHttpError::new(
+            HttpErrorKind::HttpStatus,
+            "Today requires account verification or has restricted this account",
+        );
+        error.status = Some(StatusCode::FORBIDDEN);
+        error.enforcement = true;
+        return Err(error);
+    }
+    let mut buffered = axum::http::Response::new(body);
+    *buffered.status_mut() = status;
+    *buffered.headers_mut() = headers;
+    response = Response::from(buffered);
+    response.extensions_mut().insert(Arc::new(permit));
+    Ok(response)
+}
+
+async fn limited_body(mut response: Response) -> Result<Vec<u8>, TodayHttpError> {
+    const LIMIT: usize = 8 * 1024 * 1024;
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|_| {
+        TodayHttpError::new(
+            HttpErrorKind::Transport,
+            "Today response body transport failed",
+        )
+    })? {
+        if chunk.len() > LIMIT.saturating_sub(bytes.len()) {
+            return Err(TodayHttpError::new(
+                HttpErrorKind::InvalidResponse,
+                "Today response body exceeded 8 MiB limit",
+            ));
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(bytes)
 }
 
 pub(crate) async fn response_json(
@@ -162,10 +295,13 @@ pub(crate) async fn response_json(
 
 #[derive(Clone)]
 pub struct TodayHttpClient {
+    pub(crate) control: Arc<RequestControl>,
     client: Client,
+    config: GatewayConfig,
     base: String,
     app_version: String,
     msg_api_version: MsgApiVersion,
+    output_token_reserve: u64,
 }
 
 pub struct WsTicket {
@@ -178,9 +314,9 @@ pub struct WsTicket {
 pub struct DeviceRegistration {
     name: String,
     client_platform: &'static str,
-    client_type: &'static str,
+    client_type: String,
     platform: &'static str,
-    version: &'static str,
+    version: String,
     notification_enabled: bool,
     client_machine_id: String,
 }
@@ -189,10 +325,10 @@ impl DeviceRegistration {
     pub fn connector(client_machine_id: String) -> Self {
         Self {
             name: "Codex Workspace Connector".into(),
-            client_platform: "linux",
-            client_type: "linux-connector",
-            platform: "linux",
-            version: "2.0.0",
+            client_platform: std::env::consts::OS,
+            client_type: format!("{}-connector", std::env::consts::OS),
+            platform: std::env::consts::OS,
+            version: GatewayConfig::default().app_version,
             notification_enabled: false,
             client_machine_id,
         }
@@ -246,10 +382,33 @@ impl TodayHttpClient {
     pub fn new(config: &GatewayConfig) -> Result<Self, TodayHttpError> {
         Ok(Self {
             client: build_client(config)?,
+            config: config.clone(),
+            control: RequestControl::shared(config),
             base: config.api_base_url.trim_end_matches('/').into(),
             app_version: config.app_version.clone(),
             msg_api_version: config.msg_api_version,
+            output_token_reserve: config.upstream_output_token_reserve,
         })
+    }
+
+    pub(crate) fn proxy_for_jwt(&self, jwt: &str) -> Option<String> {
+        self.control
+            .account_for_jwt(jwt)
+            .and_then(|account| self.config.account_proxies.get(&account).cloned())
+            .or_else(|| self.config.upstream_proxy.clone())
+    }
+
+    fn client_for_jwt(&self, jwt: &str) -> Result<Client, TodayHttpError> {
+        let Some(account) = self.control.account_for_jwt(jwt) else {
+            if !self.config.account_proxies.is_empty() {
+                return Err(TodayHttpError::new(
+                    HttpErrorKind::Configuration,
+                    "JWT has no account proxy binding",
+                ));
+            }
+            return Ok(self.client.clone());
+        };
+        self.control.client_for_account(&self.config, &account)
     }
 
     fn request(
@@ -260,14 +419,14 @@ impl TodayHttpClient {
         device_id: Option<&str>,
     ) -> Result<RequestBuilder, TodayHttpError> {
         let headers =
-            constants::request_headers(&self.app_version, Some(jwt), device_id).map_err(|_| {
+            constants::request_headers(&self.config, Some(jwt), device_id).map_err(|_| {
                 TodayHttpError::new(
                     HttpErrorKind::Configuration,
                     "invalid Today request headers",
                 )
             })?;
         Ok(self
-            .client
+            .client_for_jwt(jwt)?
             .request(method, format!("{}{path}", self.base))
             .headers(headers))
     }
@@ -282,6 +441,7 @@ impl TodayHttpClient {
             self.request(Method::POST, constants::WS_TICKET, jwt, Some(device_id))?
                 .json(&json!({"deviceId": device_id})),
             operation,
+            &self.control,
         )
         .await?;
         let header_url = response
@@ -306,10 +466,14 @@ impl TodayHttpClient {
         registration: &DeviceRegistration,
     ) -> Result<String, TodayHttpError> {
         let operation = "register connector device";
+        let mut registration =
+            serde_json::to_value(registration).map_err(|_| TodayHttpError::invalid(operation))?;
+        registration["version"] = json!(self.app_version);
         let response = send(
             self.request(Method::POST, constants::DEVICES, jwt, None)?
-                .json(registration),
+                .json(&registration),
             operation,
+            &self.control,
         )
         .await?;
         let value = response_json(response, operation).await?;
@@ -332,13 +496,17 @@ impl TodayHttpClient {
             .map_err(|_| TodayHttpError::invalid(operation))?
             .push(device_id)
             .push("tools");
-        let headers = constants::request_headers(&self.app_version, Some(jwt), Some(device_id))
+        let headers = constants::request_headers(&self.config, Some(jwt), Some(device_id))
             .map_err(|_| {
                 TodayHttpError::new(HttpErrorKind::Configuration, "invalid connector headers")
             })?;
         let response = send(
-            self.client.put(url).headers(headers).json(catalog),
+            self.client_for_jwt(jwt)?
+                .put(url)
+                .headers(headers)
+                .json(catalog),
             operation,
+            &self.control,
         )
         .await?;
         success(response, operation).await
@@ -351,6 +519,14 @@ impl TodayHttpClient {
         message: &SendMessage,
     ) -> Result<MessageReceipt, TodayHttpError> {
         let operation = "send message";
+        let input_bytes = message.parts.iter().fold(0u64, |total, part| {
+            total.saturating_add(match part {
+                MessagePart::Text { text } => text.len() as u64,
+                MessagePart::File { .. } => 4096,
+            })
+        });
+        self.control
+            .reserve_tokens(input_bytes.saturating_add(self.output_token_reserve))?;
         let (path, payload) = match self.msg_api_version {
             MsgApiVersion::V1 => {
                 let parts: Vec<Value> = message
@@ -423,6 +599,7 @@ impl TodayHttpClient {
             self.request(Method::POST, path, jwt, Some(device_id))?
                 .json(&payload),
             operation,
+            &self.control,
         )
         .await?;
         if !response.status().is_success() {
@@ -455,6 +632,7 @@ impl TodayHttpClient {
         file: &AttachmentPayload,
     ) -> Result<Value, TodayHttpError> {
         let operation = "upload context attachment";
+        self.control.reserve_tokens(file.content.len() as u64)?;
         let part = multipart::Part::bytes(file.content.as_bytes().to_vec())
             .file_name(file.filename.clone())
             .mime_str("text/markdown")
@@ -468,6 +646,7 @@ impl TodayHttpClient {
                         .part("file", part),
                 ),
             operation,
+            &self.control,
         )
         .await?;
         let value = response_json(response, operation).await?;
@@ -496,6 +675,7 @@ impl TodayHttpClient {
             )?
             .query(&[("conversationId", conversation_id)]),
             operation,
+            &self.control,
         )
         .await?;
         let value = response_json(response, operation).await?;
@@ -517,6 +697,7 @@ impl TodayHttpClient {
             self.request(Method::PUT, constants::MODEL_OPTION, jwt, None)?
                 .json(&json!({"optionId": model_id})),
             operation,
+            &self.control,
         )
         .await?;
         success(response, operation).await
@@ -533,7 +714,12 @@ impl TodayHttpClient {
 
     async fn get_pricing(&self, jwt: &str, path: &str) -> Result<Value, TodayHttpError> {
         let operation = "get pricing information";
-        let response = send(self.request(Method::GET, path, jwt, None)?, operation).await?;
+        let response = send(
+            self.request(Method::GET, path, jwt, None)?,
+            operation,
+            &self.control,
+        )
+        .await?;
         response_json(response, operation).await
     }
 }

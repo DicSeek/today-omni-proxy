@@ -49,7 +49,7 @@ pub fn normalize_model_id(model: &str) -> String {
 }
 
 pub fn request_headers(
-    app_version: &str,
+    config: &crate::config::GatewayConfig,
     jwt: Option<&str>,
     device_id: Option<&str>,
 ) -> Result<HeaderMap, reqwest::header::InvalidHeaderValue> {
@@ -59,12 +59,18 @@ pub fn request_headers(
         "x-client-capabilities",
         HeaderValue::from_static(CLIENT_CAPABILITIES),
     );
-    headers.insert("x-app-version", HeaderValue::from_str(app_version)?);
-    headers.insert("x-client-platform", HeaderValue::from_static("web"));
-    headers.insert("x-timezone", HeaderValue::from_static("Asia/Shanghai"));
+    headers.insert("x-app-version", HeaderValue::from_str(&config.app_version)?);
     headers.insert(
-        "accept-language",
-        HeaderValue::from_static("zh-CN,zh;q=0.9"),
+        "x-client-platform",
+        HeaderValue::from_static(std::env::consts::OS),
+    );
+    headers.insert(
+        "user-agent",
+        HeaderValue::from_str(config.user_agent.as_deref().unwrap_or(&format!(
+            "today-codex-gateway/{} ({})",
+            config.app_version,
+            std::env::consts::OS
+        )))?,
     );
     if let Some(jwt) = jwt {
         let mut value = HeaderValue::from_str(&format!("Bearer {jwt}"))?;

@@ -115,15 +115,26 @@ codex -c model_provider=today -c model=deepseek-v4.1-flash
 | `DATA_DIR` | 系统本地数据目录下的 `today-codex-gateway` | 账号和设备数据目录 |
 | `AUTH_BASE_URL` / `API_BASE_URL` / `WS_BASE_URL` | `https://auth.todayai.cn` / `https://api.todayai.cn` / `wss://api.todayai.cn` | Today 上游端点 |
 | `APP_VERSION` | `2.0.0` | 上游客户端版本头 |
+| `USER_AGENT` | `today-codex-gateway/<APP_VERSION> (<运行平台>)` | 可选的透明客户端标识；设备注册与请求头使用同一 `APP_VERSION` 和运行平台 |
 | `MSG_API_VERSION` / `RESULT_DATA_MODE` | `v1` / `string` | 上游消息接口 (`v1`、`v3`) 和工具结果格式 (`string`、`object`) |
 | `COALESCE_WINDOW_MS` / `COALESCE_MAX_MS` | `120` / `350` | 并行调用合批窗口和上限 |
 | `HEARTBEAT_INTERVAL_MS` / `PROGRESS_INTERVAL_MS` | `30000` / `20000` | WebSocket 心跳和挂起工具进度间隔 |
 | `SESSION_IDLE_TTL_MS` / `TURN_TIMEOUT_MS` / `WS_CONNECT_TIMEOUT_MS` | `1800000` / `300000` / `15000` | 会话空闲、单轮和建连超时 |
 | `ATTACHMENT_THRESHOLD_BYTES` / `TOOL_RESULT_MAX_BYTES` | `65536` / `122880` | 上游上下文附件阈值和单条工具结果裁剪上限 |
 | `MAX_DEVICES_PER_ACCOUNT` | `3` | 每个账号的设备槽位上限 |
+| `UPSTREAM_RPM` / `UPSTREAM_QPS` | `60` / `2` | 网关进程共享的上游请求速率预算，取两者更严格限制 |
+| `UPSTREAM_TPM` / `UPSTREAM_OUTPUT_TOKEN_RESERVE` | `120000` / `4096` | 进程共享的保守 token 预算；按输入 UTF-8 字节数加每次输出预留估算，并非模型 tokenizer 的精确 token 数 |
+| `UPSTREAM_MAX_CONCURRENT` / `UPSTREAM_JITTER_MS` | `4` / `250` | 上游请求全局并发上限与请求抖动范围 |
+| `UPSTREAM_PROXY` | 空 | 所有账号共用的 HTTP CONNECT 代理 URL |
+| `ACCOUNT_PROXIES` | 空 JSON 对象 | 账号标签到 HTTP CONNECT 代理 URL 的 JSON 映射，例如 `{"work":"http://127.0.0.1:8080"}`；匹配的账号 HTTP、WebSocket 与 JWT 刷新共用其出口 |
+| `AUTO_PUMP_MAX` | `2` | 开启自动续推后的单轮最大追问次数；设为 `0` 可关闭自动续推轮次 |
 | `ALLOW_CLOUD_WEB_SEARCH` | `false` | 允许上游云端搜索 |
 | `ENABLE_AUTO_PUMP` / `ENABLE_DSML_FALLBACK` | `false` / `false` | 半截回复自动续推和 DSML 工具调用兜底 |
 | `LOG_LEVEL` | `info` | 网关日志级别 |
+
+网关对 OTP 按规范化手机号执行服务端 60 秒冷却，同一网关实例还执行 5 秒全局短信发送间隔。上游 429、403、451、challenge/CAPTCHA、连续 5 次服务器或传输错误会触发全局出站熔断；429 冷却遵循 `Retry-After`，请求不会自动切换到另一个账号重发。账号收到 403/451 或封禁、人机验证提示时会隔离，429 会冷却；WebSocket 原生工具结果续传前会再次检查账号状态。
+
+代理采用显式配置且失败关闭。HTTP 与 WebSocket 共用同一账号路由，账号 Cookie Jar 按标签隔离。网关保持正常 TLS 校验，不模拟浏览器 TLS 指纹。
 
 `status` 读取持久化的账号和注册设备记录。运行中的会话和设备占用可通过 `/health` 查看。两个推理端点的单个 JSON 请求体上限为 16 MiB。
 

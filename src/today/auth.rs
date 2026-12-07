@@ -1,4 +1,5 @@
-use std::path::Path;
+use super::request_control::RequestControl;
+use std::{path::Path, sync::Arc};
 
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use chrono::{DateTime, Utc};
@@ -47,9 +48,10 @@ pub struct VerifiedCredentials {
 
 #[derive(Clone)]
 pub struct TodayAuth {
+    control: Arc<RequestControl>,
+    config: GatewayConfig,
     client: Client,
     base: String,
-    app_version: String,
     use_secure_cookies: bool,
 }
 
@@ -57,15 +59,22 @@ impl TodayAuth {
     pub fn new(config: &GatewayConfig) -> Result<Self, TodayHttpError> {
         Ok(Self {
             client: build_client(config)?,
+            control: RequestControl::shared(config),
+            config: config.clone(),
             base: config.auth_base_url.trim_end_matches('/').into(),
-            app_version: config.app_version.clone(),
             use_secure_cookies: reqwest::Url::parse(&config.auth_base_url)
                 .is_ok_and(|url| url.scheme() == "https"),
         })
     }
 
+    pub fn for_account(&self, account: &str) -> Result<Self, TodayHttpError> {
+        let mut auth = self.clone();
+        auth.client = self.control.client_for_account(&self.config, account)?;
+        Ok(auth)
+    }
+
     fn request(&self, path: &str) -> Result<reqwest::RequestBuilder, TodayHttpError> {
-        let headers = constants::request_headers(&self.app_version, None, None).map_err(|_| {
+        let headers = constants::request_headers(&self.config, None, None).map_err(|_| {
             TodayHttpError::new(
                 HttpErrorKind::Configuration,
                 "invalid Today authentication headers",
@@ -80,10 +89,12 @@ impl TodayAuth {
     pub async fn send_phone_otp(&self, phone_number: &str) -> Result<(), TodayHttpError> {
         let operation = "send phone verification code";
         let normalized = normalize_phone_number(phone_number);
+        self.control.reserve_otp(&normalized)?;
         let response = send(
             self.request(constants::SEND_OTP)?
                 .json(&json!({"phoneNumber": normalized})),
             operation,
+            &self.control,
         )
         .await?;
         if !response.status().is_success() {
@@ -103,6 +114,7 @@ impl TodayAuth {
             self.request(constants::VERIFY_OTP)?
                 .json(&json!({"phoneNumber": normalized, "code": code.trim()})),
             operation,
+            &self.control,
         )
         .await?;
         if !(response.status().is_success() || response.status().is_redirection()) {
@@ -159,6 +171,7 @@ impl TodayAuth {
                 .header(header::COOKIE, cookie)
                 .json(&json!({"audience": constants::TOKEN_AUDIENCE, "expiresIn": 3600})),
             operation,
+            &self.control,
         )
         .await?;
         if !response.status().is_success() {

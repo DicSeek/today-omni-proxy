@@ -53,6 +53,10 @@ fn f04_concurrent_account_pool_instances_do_not_overwrite_each_other() {
     let dir = tempfile::tempdir().unwrap();
     let config = GatewayConfig {
         data_dir: dir.path().into(),
+        upstream_rpm: 1_000_000,
+        upstream_qps: 1_000_000,
+        upstream_tpm: u64::MAX,
+        upstream_jitter_ms: 0,
         ..GatewayConfig::default()
     };
     let first = AccountPool::open(&config, StorageMode::Plain).unwrap();
@@ -73,6 +77,10 @@ fn f05_duplicate_upstream_user_identity_is_rejected_or_merged() {
     let dir = tempfile::tempdir().unwrap();
     let config = GatewayConfig {
         data_dir: dir.path().into(),
+        upstream_rpm: 1_000_000,
+        upstream_qps: 1_000_000,
+        upstream_tpm: u64::MAX,
+        upstream_jitter_ms: 0,
         ..GatewayConfig::default()
     };
     let pool = AccountPool::open(&config, StorageMode::Plain).unwrap();
@@ -160,6 +168,10 @@ async fn f06_401_triggers_single_flight_refresh_once_then_deactivates_and_403_qu
         data_dir: dir.path().into(),
         auth_base_url: format!("http://{address}"),
         api_base_url: format!("http://{address}"),
+        upstream_rpm: 1_000_000,
+        upstream_qps: 1_000_000,
+        upstream_tpm: u64::MAX,
+        upstream_jitter_ms: 0,
         ..GatewayConfig::default()
     };
     let pool = AccountPool::open(&config, StorageMode::Plain).unwrap();
@@ -242,6 +254,10 @@ async fn f12_concurrent_catalog_refreshes_coalesce_to_single_pricing_get() {
     let config = GatewayConfig {
         data_dir: dir.path().into(),
         api_base_url: format!("http://{address}"),
+        upstream_rpm: 1_000_000,
+        upstream_qps: 1_000_000,
+        upstream_tpm: u64::MAX,
+        upstream_jitter_ms: 0,
         ..GatewayConfig::default()
     };
     let pool = AccountPool::open(&config, StorageMode::Plain).unwrap();
@@ -279,6 +295,10 @@ async fn cooldown_429_respects_retry_after_with_zero_upstream_requests() {
         data_dir: dir.path().into(),
         auth_base_url: format!("http://{address}"),
         api_base_url: format!("http://{address}"),
+        upstream_rpm: 1_000_000,
+        upstream_qps: 1_000_000,
+        upstream_tpm: u64::MAX,
+        upstream_jitter_ms: 0,
         ..GatewayConfig::default()
     };
     let pool = AccountPool::open(&config, StorageMode::Plain).unwrap();
@@ -358,6 +378,10 @@ fn f04_hot_reload_syncs_external_upsert_and_remove() {
     let dir = tempfile::tempdir().unwrap();
     let config = GatewayConfig {
         data_dir: dir.path().into(),
+        upstream_rpm: 1_000_000,
+        upstream_qps: 1_000_000,
+        upstream_tpm: u64::MAX,
+        upstream_jitter_ms: 0,
         ..GatewayConfig::default()
     };
     let serve_pool = AccountPool::open(&config, StorageMode::Plain).unwrap();
@@ -408,6 +432,10 @@ async fn f06_quarantined_status_and_redacted_reason_visible_in_health_and_ui() {
         data_dir: dir.path().into(),
         auth_base_url: format!("http://{address}"),
         api_base_url: format!("http://{address}"),
+        upstream_rpm: 1_000_000,
+        upstream_qps: 1_000_000,
+        upstream_tpm: u64::MAX,
+        upstream_jitter_ms: 0,
         ..GatewayConfig::default()
     };
     let manager = today_codex_gateway::today::session_actor::SessionManager::open(

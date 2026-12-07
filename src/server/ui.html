@@ -807,7 +807,7 @@
         try {
           await apiFetch('/ui/api/accounts/send-otp', {
             method: 'POST',
-            body: { phone },
+            body: { phone, label: document.getElementById('form-otp').label.value.trim() || null },
           });
           showToast('验证码已发送');
           otpCooldown = 60;

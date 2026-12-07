@@ -218,6 +218,10 @@ impl MockToday {
             progress_interval_ms: 35,
             turn_timeout_ms: 4_000,
             ws_connect_timeout_ms: 1_000,
+            upstream_rpm: 1_000_000,
+            upstream_qps: 1_000_000,
+            upstream_tpm: u64::MAX,
+            upstream_jitter_ms: 0,
             ..GatewayConfig::default()
         }
     }
@@ -350,12 +354,17 @@ async fn register(
     if account(&headers).is_empty()
         || ["clientType", "clientPlatform", "platform", "version"]
             .iter()
-            .zip(["linux-connector", "linux", "linux", "2.0.0"])
+            .zip([
+                format!("{}-connector", std::env::consts::OS),
+                std::env::consts::OS.into(),
+                std::env::consts::OS.into(),
+                "2.0.0".into(),
+            ])
             .any(|(key, value)| payload[*key] != value)
         || payload["notificationEnabled"] != false
         || headers
             .get("x-client-platform")
-            .is_none_or(|value| value != "web")
+            .is_none_or(|value| value != std::env::consts::OS)
     {
         return StatusCode::BAD_REQUEST.into_response();
     }

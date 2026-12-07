@@ -35,6 +35,7 @@ struct UiError {
     status: StatusCode,
     code: &'static str,
     message: String,
+    retry_after: Option<u64>,
 }
 
 impl UiError {
@@ -43,6 +44,7 @@ impl UiError {
             status,
             code,
             message: redact_text(&message.into()),
+            retry_after: None,
         }
     }
 
@@ -57,7 +59,7 @@ impl UiError {
 
 impl IntoResponse for UiError {
     fn into_response(self) -> Response {
-        (
+        let mut response = (
             self.status,
             Json(json!({
                 "error": {
@@ -66,7 +68,13 @@ impl IntoResponse for UiError {
                 }
             })),
         )
-            .into_response()
+            .into_response();
+        if let Some(seconds) = self.retry_after
+            && let Ok(value) = HeaderValue::from_str(&seconds.to_string())
+        {
+            response.headers_mut().insert(header::RETRY_AFTER, value);
+        }
+        response
     }
 }
 
@@ -337,6 +345,8 @@ async fn status(State(state): State<GatewayState>) -> Json<Value> {
 #[derive(Deserialize)]
 struct SendOtpRequest {
     phone: String,
+    #[serde(default)]
+    label: Option<String>,
 }
 
 async fn send_otp(
@@ -348,21 +358,39 @@ async fn send_otp(
     if phone.is_empty() {
         return Err(UiError::bad_request("手机号不能为空"));
     }
-    let auth = TodayAuth::new(&state.config).map_err(|e| {
-        UiError::from_state(
-            &state,
-            StatusCode::BAD_GATEWAY,
-            "auth_init_failed",
-            &e.to_string(),
-        )
-    })?;
+    let auth = TodayAuth::new(&state.config)
+        .and_then(|auth| {
+            auth.for_account(
+                req.label
+                    .as_deref()
+                    .filter(|label| !label.trim().is_empty())
+                    .map(str::trim)
+                    .unwrap_or(phone),
+            )
+        })
+        .map_err(|e| {
+            UiError::from_state(
+                &state,
+                StatusCode::BAD_GATEWAY,
+                "auth_init_failed",
+                &e.to_string(),
+            )
+        })?;
     auth.send_phone_otp(phone).await.map_err(|e| {
-        UiError::from_state(
+        let mut error = UiError::from_state(
             &state,
-            StatusCode::BAD_GATEWAY,
+            match (e.status, e.kind) {
+                (Some(StatusCode::TOO_MANY_REQUESTS), _) => StatusCode::TOO_MANY_REQUESTS,
+                (_, HttpErrorKind::Unavailable) => StatusCode::SERVICE_UNAVAILABLE,
+                _ => StatusCode::BAD_GATEWAY,
+            },
             "send_otp_failed",
             &e.to_string(),
-        )
+        );
+        error.retry_after = e
+            .retry_after
+            .map(|duration| duration.as_secs().saturating_add(1));
+        error
     })?;
     Ok(Json(json!({ "ok": true })))
 }
@@ -386,14 +414,16 @@ async fn verify_otp(
         return Err(UiError::bad_request("手机号和验证码不能为空"));
     }
     let label = normalize_label(req.label);
-    let auth = TodayAuth::new(&state.config).map_err(|e| {
-        UiError::from_state(
-            &state,
-            StatusCode::BAD_GATEWAY,
-            "auth_init_failed",
-            &e.to_string(),
-        )
-    })?;
+    let auth = TodayAuth::new(&state.config)
+        .and_then(|auth| auth.for_account(&label))
+        .map_err(|e| {
+            UiError::from_state(
+                &state,
+                StatusCode::BAD_GATEWAY,
+                "auth_init_failed",
+                &e.to_string(),
+            )
+        })?;
     let verified = auth.verify_phone_otp(phone, code).await.map_err(|e| {
         UiError::from_state(
             &state,
@@ -459,14 +489,16 @@ async fn import_cookie(
             &e.to_string(),
         )
     })?;
-    let auth = TodayAuth::new(&state.config).map_err(|e| {
-        UiError::from_state(
-            &state,
-            StatusCode::BAD_GATEWAY,
-            "auth_init_failed",
-            &e.to_string(),
-        )
-    })?;
+    let auth = TodayAuth::new(&state.config)
+        .and_then(|auth| auth.for_account(&label))
+        .map_err(|e| {
+            UiError::from_state(
+                &state,
+                StatusCode::BAD_GATEWAY,
+                "auth_init_failed",
+                &e.to_string(),
+            )
+        })?;
     let jwt = auth.exchange_jwt(&cookie).await.map_err(|e| {
         UiError::from_state(
             &state,
@@ -528,14 +560,16 @@ async fn import_desktop(
             &e.to_string(),
         )
     })?;
-    let auth = TodayAuth::new(&state.config).map_err(|e| {
-        UiError::from_state(
-            &state,
-            StatusCode::BAD_GATEWAY,
-            "auth_init_failed",
-            &e.to_string(),
-        )
-    })?;
+    let auth = TodayAuth::new(&state.config)
+        .and_then(|auth| auth.for_account(&label))
+        .map_err(|e| {
+            UiError::from_state(
+                &state,
+                StatusCode::BAD_GATEWAY,
+                "auth_init_failed",
+                &e.to_string(),
+            )
+        })?;
     let jwt = auth
         .exchange_jwt(&verified.session_cookie)
         .await

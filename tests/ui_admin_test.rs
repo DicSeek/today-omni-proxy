@@ -261,6 +261,15 @@ async fn ui_end_to_end_account_lifecycle_and_probe_tools() {
         .await
         .unwrap();
     assert_eq!(send_resp.status(), StatusCode::OK);
+    let duplicate_otp = client
+        .post(format!("{base}/ui/api/accounts/send-otp"))
+        .header("X-Today-UI-Token", &csrf)
+        .json(&json!({ "phone": "+8613800138000" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(duplicate_otp.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(duplicate_otp.headers().get("retry-after").unwrap(), "60");
 
     // 2. verify-otp
     let verify_resp = client

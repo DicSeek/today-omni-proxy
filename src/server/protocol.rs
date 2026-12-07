@@ -109,7 +109,8 @@ impl From<TodayHttpError> for ApiError {
                 "rate_limit_error",
                 "rate_limit_exceeded",
                 "Today quota or rate limit reached",
-            );
+            )
+            .with_retry_after(error.retry_after);
         }
         match error.kind {
             HttpErrorKind::Configuration => Self::invalid("Invalid Today tool configuration"),

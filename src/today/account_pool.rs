@@ -263,7 +263,9 @@ impl AccountPool {
                         })
                         .map(|(id, _)| id.clone())
                         .collect();
-                    futures_util::future::join_all(due.iter().map(|id| owner.jwt(id))).await;
+                    for id in due {
+                        let _ = owner.jwt(&id).await;
+                    }
                 }
             });
         });
@@ -318,6 +320,7 @@ impl AccountPool {
             records.insert(id.clone(), record);
             Ok(())
         })?;
+        self.0.http.control.unbind_account(&id);
         if let Some(key) = subject_to_clear {
             self.0.quota_refreshed_at.lock().unwrap().remove(&key);
             self.0
@@ -355,6 +358,7 @@ impl AccountPool {
             record.state = AccountState::default();
             Ok(())
         })?;
+        self.0.http.control.unbind_account(id);
         if let Some(key) = removed_key {
             self.0.locks.lock().unwrap().remove(&key);
             self.0.quota_refreshed_at.lock().unwrap().remove(&key);
@@ -400,6 +404,15 @@ impl AccountPool {
                 }
             })
             .collect()
+    }
+
+    pub fn account_available(&self, account_id: &str) -> bool {
+        self.0
+            .records
+            .lock()
+            .unwrap()
+            .get(account_id)
+            .is_some_and(|record| !record.deleted && record.state.available(Utc::now()))
     }
 
     pub fn redact_status_text(&self, text: &str, gateway_key: Option<&str>) -> String {
@@ -578,6 +591,7 @@ impl AccountPool {
                     .is_some_and(|expiry| expiry > now + REFRESH_MARGIN)
                     && let Some(jwt) = record.jwt.take()
                 {
+                    self.0.http.control.bind_jwt(&jwt, account_id);
                     return Ok(jwt);
                 }
                 let (tx, rx) = watch::channel(None);
@@ -605,6 +619,9 @@ impl AccountPool {
         };
         loop {
             if let Some(result) = refresh.borrow_and_update().clone() {
+                if let Ok(jwt) = &result {
+                    self.0.http.control.bind_jwt(jwt, account_id);
+                }
                 return result;
             }
             refresh.changed().await.map_err(|_| {
@@ -635,6 +652,7 @@ impl AccountPool {
                     .is_some_and(|expiry| expiry > now + REFRESH_MARGIN)
                 && let Some(jwt) = record.jwt
             {
+                self.0.http.control.bind_jwt(&jwt, account_id);
                 return Ok(jwt);
             }
             if let Some(active) = flight
@@ -669,6 +687,9 @@ impl AccountPool {
         };
         loop {
             if let Some(result) = refresh.borrow_and_update().clone() {
+                if let Ok(jwt) = &result {
+                    self.0.http.control.bind_jwt(jwt, account_id);
+                }
                 return result;
             }
             refresh.changed().await.map_err(|_| {
@@ -978,6 +999,16 @@ impl AccountPool {
         account_id: &str,
         error: &TodayHttpError,
     ) -> Result<(), TodayHttpError> {
+        if error.kind == HttpErrorKind::Unavailable {
+            return Ok(());
+        }
+        if error.enforcement || super::http_client::enforcement_signal(&error.to_string()) {
+            return self.update_state_for(account_id, None, |state| {
+                state.status = AccountStatus::Quarantined;
+                state.cooldown_until = None;
+                state.status_reason = Some(redact_text(&error.to_string()));
+            });
+        }
         match error.status {
             Some(StatusCode::TOO_MANY_REQUESTS) => {
                 self.update(|records| {
@@ -1007,7 +1038,7 @@ impl AccountPool {
                     Ok(())
                 })?;
             }
-            Some(StatusCode::FORBIDDEN) => {
+            Some(StatusCode::FORBIDDEN | StatusCode::UNAVAILABLE_FOR_LEGAL_REASONS) => {
                 self.update_state_for(account_id, None, |state| {
                     apply_failure(state, error, false);
                 })?;
@@ -1060,7 +1091,12 @@ impl AccountPool {
         previous: &AccountRecord,
         expire_on_failure: bool,
     ) -> RefreshResult {
-        let result = self.0.auth.exchange_jwt(&previous.session_cookie).await;
+        let result = self
+            .0
+            .auth
+            .for_account(account_id)?
+            .exchange_jwt(&previous.session_cookie)
+            .await;
         self.update(|records| {
             let record = records
                 .get_mut(account_id)
@@ -1189,6 +1225,12 @@ fn account_changed() -> TodayHttpError {
 
 fn apply_failure(state: &mut AccountState, error: &TodayHttpError, refresh: bool) {
     let reason = Some(redact_text(&error.to_string()));
+    if error.enforcement || super::http_client::enforcement_signal(&error.to_string()) {
+        state.status = AccountStatus::Quarantined;
+        state.cooldown_until = None;
+        state.status_reason = reason;
+        return;
+    }
     match error.status {
         Some(StatusCode::TOO_MANY_REQUESTS) => {
             let retry = error
@@ -1209,7 +1251,7 @@ fn apply_failure(state: &mut AccountState, error: &TodayHttpError, refresh: bool
             state.cooldown_until = None;
             state.status_reason = reason;
         }
-        Some(StatusCode::FORBIDDEN) => {
+        Some(StatusCode::FORBIDDEN | StatusCode::UNAVAILABLE_FOR_LEGAL_REASONS) => {
             state.status = AccountStatus::Quarantined;
             state.cooldown_until = None;
             state.status_reason = reason;

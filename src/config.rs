@@ -1,4 +1,4 @@
-use std::{env, net::IpAddr, path::PathBuf, str::FromStr};
+use std::{collections::BTreeMap, env, net::IpAddr, path::PathBuf, str::FromStr};
 
 use serde::{Deserialize, Serialize};
 
@@ -48,6 +48,7 @@ pub struct GatewayConfig {
     pub api_key: Option<String>,
     pub data_dir: PathBuf,
     pub app_version: String,
+    pub user_agent: Option<String>,
     pub msg_api_version: MsgApiVersion,
     pub result_data_mode: ResultDataMode,
     pub coalesce_window_ms: u64,
@@ -61,6 +62,15 @@ pub struct GatewayConfig {
     pub attachment_threshold_bytes: usize,
     pub tool_result_max_bytes: usize,
     pub max_devices_per_account: usize,
+    pub upstream_rpm: u32,
+    pub upstream_tpm: u64,
+    pub upstream_output_token_reserve: u64,
+    pub upstream_qps: u32,
+    pub upstream_max_concurrent: usize,
+    pub upstream_jitter_ms: u64,
+    pub upstream_proxy: Option<String>,
+    pub account_proxies: BTreeMap<String, String>,
+    pub auto_pump_max: u8,
     pub allow_cloud_web_search: bool,
     pub enable_auto_pump: bool,
     pub enable_dsml_fallback: bool,
@@ -80,6 +90,7 @@ impl Default for GatewayConfig {
                 .unwrap_or_else(|| PathBuf::from("."))
                 .join("today-codex-gateway"),
             app_version: "2.0.0".into(),
+            user_agent: None,
             msg_api_version: MsgApiVersion::V1,
             result_data_mode: ResultDataMode::String,
             coalesce_window_ms: 120,
@@ -93,6 +104,15 @@ impl Default for GatewayConfig {
             attachment_threshold_bytes: 65_536,
             tool_result_max_bytes: 122_880,
             max_devices_per_account: 3,
+            upstream_rpm: 60,
+            upstream_tpm: 120_000,
+            upstream_output_token_reserve: 4096,
+            upstream_qps: 2,
+            upstream_max_concurrent: 4,
+            upstream_jitter_ms: 250,
+            upstream_proxy: None,
+            account_proxies: BTreeMap::new(),
+            auto_pump_max: 2,
             allow_cloud_web_search: false,
             enable_auto_pump: false,
             enable_dsml_fallback: false,
@@ -133,6 +153,7 @@ impl GatewayConfig {
         config.api_key = read_setting("API_KEY")?.filter(|value| !value.is_empty());
         setting!(data_dir, "DATA_DIR");
         setting!(app_version, "APP_VERSION");
+        config.user_agent = read_setting("USER_AGENT")?.filter(|value| !value.is_empty());
         setting!(msg_api_version, "MSG_API_VERSION");
         setting!(result_data_mode, "RESULT_DATA_MODE");
         setting!(coalesce_window_ms, "COALESCE_WINDOW_MS");
@@ -146,6 +167,22 @@ impl GatewayConfig {
         setting!(attachment_threshold_bytes, "ATTACHMENT_THRESHOLD_BYTES");
         setting!(tool_result_max_bytes, "TOOL_RESULT_MAX_BYTES");
         setting!(max_devices_per_account, "MAX_DEVICES_PER_ACCOUNT");
+        setting!(upstream_rpm, "UPSTREAM_RPM");
+        setting!(upstream_tpm, "UPSTREAM_TPM");
+        setting!(
+            upstream_output_token_reserve,
+            "UPSTREAM_OUTPUT_TOKEN_RESERVE"
+        );
+        setting!(upstream_qps, "UPSTREAM_QPS");
+        setting!(upstream_max_concurrent, "UPSTREAM_MAX_CONCURRENT");
+        setting!(upstream_jitter_ms, "UPSTREAM_JITTER_MS");
+        config.upstream_proxy =
+            read_setting("UPSTREAM_PROXY")?.filter(|value| !value.trim().is_empty());
+        if let Some(value) = read_setting("ACCOUNT_PROXIES")? {
+            config.account_proxies =
+                serde_json::from_str(&value).map_err(|_| invalid("ACCOUNT_PROXIES"))?;
+        }
+        setting!(auto_pump_max, "AUTO_PUMP_MAX");
         setting!(bool allow_cloud_web_search, "ALLOW_CLOUD_WEB_SEARCH");
         setting!(bool enable_auto_pump, "ENABLE_AUTO_PUMP");
         setting!(bool enable_dsml_fallback, "ENABLE_DSML_FALLBACK");
@@ -155,6 +192,10 @@ impl GatewayConfig {
     }
 
     pub fn validate(&self) -> Result<(), ConfigError> {
+        if let Some(user_agent) = &self.user_agent {
+            reqwest::header::HeaderValue::from_str(user_agent)
+                .map_err(|_| invalid("USER_AGENT"))?;
+        }
         if !self.host.is_loopback()
             && self
                 .api_key
@@ -195,6 +236,33 @@ impl GatewayConfig {
         }
         if self.max_devices_per_account == 0 {
             return Err(invalid("MAX_DEVICES_PER_ACCOUNT"));
+        }
+        if self.upstream_rpm == 0
+            || self.upstream_qps == 0
+            || self.upstream_tpm == 0
+            || self.upstream_output_token_reserve == 0
+        {
+            return Err(invalid("UPSTREAM_RPM/UPSTREAM_QPS"));
+        }
+        if self.upstream_max_concurrent == 0 {
+            return Err(invalid("UPSTREAM_MAX_CONCURRENT"));
+        }
+        for proxy in self
+            .upstream_proxy
+            .iter()
+            .chain(self.account_proxies.values())
+        {
+            let url = reqwest::Url::parse(proxy)
+                .map_err(|_| invalid("UPSTREAM_PROXY/ACCOUNT_PROXIES"))?;
+            // Both HTTP and WebSocket use the same HTTP CONNECT transport.
+            if url.scheme() != "http"
+                || url.host_str().is_none()
+                || url.query().is_some()
+                || url.fragment().is_some()
+                || url.path() != "/"
+            {
+                return Err(invalid("UPSTREAM_PROXY/ACCOUNT_PROXIES"));
+            }
         }
         Ok(())
     }

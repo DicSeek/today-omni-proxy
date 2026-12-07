@@ -933,6 +933,13 @@ impl TodaySessionActor {
         if native {
             let ws = self.ws.as_ref().expect("live WebSocket");
             for (upstream, is_error, data, text) in results {
+                if self
+                    .binding
+                    .as_ref()
+                    .is_none_or(|lease| !self.accounts.account_available(lease.account_id()))
+                {
+                    return Err(actor_error("Today account is cooling down or quarantined"));
+                }
                 let Some(id) = upstream else {
                     native = false;
                     break;
@@ -942,7 +949,10 @@ impl TodaySessionActor {
                 } else {
                     Ok(data)
                 };
-                if ws.send_invocation_result(&id, outcome).await.is_err() {
+                if let Err(error) = ws.send_invocation_result(&id, outcome).await {
+                    if error.kind != HttpErrorKind::Transport {
+                        return Err(error);
+                    }
                     native = false;
                     break;
                 }
@@ -975,6 +985,10 @@ impl TodaySessionActor {
         let mapper = self.mapper.as_ref().expect("turn has a tool mapper");
         if let Some(mut lease) = self.binding.take() {
             let account_id = lease.account_id().to_owned();
+            if !self.accounts.account_available(&account_id) {
+                self.binding = Some(lease);
+                return Err(actor_error("Today account is cooling down or quarantined"));
+            }
             let mut jwt = self.accounts.jwt(&account_id).await?;
             if self.ws.as_ref().is_none_or(TodayWsClient::is_closed) {
                 let device_id = lease.device_id().to_owned();
@@ -1067,6 +1081,15 @@ impl TodaySessionActor {
                 {
                     Ok(ws) => ws,
                     Err(error) => {
+                        if error.status.is_some_and(|status| {
+                            status == StatusCode::TOO_MANY_REQUESTS
+                                || status == StatusCode::FORBIDDEN
+                                || status == StatusCode::UNAVAILABLE_FOR_LEGAL_REASONS
+                        }) || error.enforcement
+                            || error.kind == HttpErrorKind::Unavailable
+                        {
+                            return Err(error);
+                        }
                         failure = Some(error);
                         continue;
                     }
@@ -1144,29 +1167,9 @@ impl TodaySessionActor {
         &mut self,
         instructions: &str,
         messages: &[NormalizedMessage],
-        preferred: Option<&str>,
+        _preferred: Option<&str>,
     ) -> Result<(), TodayHttpError> {
-        let mut remaining = self.accounts.snapshots().len().max(1);
-        loop {
-            remaining -= 1;
-            match self.post_prompt(instructions, messages, true).await {
-                Err(error)
-                    if error.status == Some(StatusCode::TOO_MANY_REQUESTS) && remaining > 0 =>
-                {
-                    if self
-                        .accounts
-                        .ranked_accounts(&self.model, preferred)
-                        .is_empty()
-                    {
-                        return Err(error);
-                    }
-                    self.ws.take();
-                    self.binding.take();
-                    self.ensure_connected(preferred).await?;
-                }
-                outcome => return outcome,
-            }
-        }
+        self.post_prompt(instructions, messages, true).await
     }
 
     async fn post_prompt(
@@ -1353,8 +1356,40 @@ impl TodaySessionActor {
                 }
                 self.upstream_terminal(Ok(usage)).await?;
             }
-            WsEvent::Failed { scope, message } if self.matches_scope(&scope) => {
-                self.upstream_terminal(Err(message)).await?;
+            WsEvent::Failed { scope, error } if self.matches_scope(&scope) => {
+                if let Some(lease) = self.binding.as_ref() {
+                    let _ = self
+                        .accounts
+                        .record_request_error(lease.account_id(), &error);
+                }
+                self.http
+                    .control
+                    .observe(
+                        if error.enforcement {
+                            Ok(StatusCode::FORBIDDEN)
+                        } else {
+                            error.status.ok_or(())
+                        },
+                        error.retry_after,
+                    )
+                    .await;
+                if error.enforcement
+                    || error.status.is_some_and(|status| {
+                        matches!(
+                            status,
+                            StatusCode::TOO_MANY_REQUESTS
+                                | StatusCode::FORBIDDEN
+                                | StatusCode::UNAVAILABLE_FOR_LEGAL_REASONS
+                        )
+                    })
+                {
+                    if let Some(ws) = self.ws.take() {
+                        ws.shutdown().await;
+                    }
+                    self.fail(&error.to_string());
+                    return Ok(());
+                }
+                self.upstream_terminal(Err(error.to_string())).await?;
             }
             WsEvent::Invocation(request) => self.receive_invocation(request).await?,
             WsEvent::InvocationCancel(id) => self.cancel_invocation(&id),
@@ -1618,7 +1653,8 @@ impl TodaySessionActor {
                     return Ok(());
                 }
                 Ok(Err(error)) if error.kind == HttpErrorKind::Transport => {
-                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    let jitter = u64::from(uuid::Uuid::new_v4().as_bytes()[0]) % 750;
+                    tokio::time::sleep(Duration::from_millis(1_000 + jitter)).await;
                 }
                 Ok(Err(error)) => return Err(error),
                 Err(_) => return Err(actor_error("Today stream recovery timed out")),
@@ -1848,7 +1884,7 @@ impl TodaySessionActor {
         let retry_required = required && !turn.required_retry;
         let pump = !required
             && self.config.enable_auto_pump
-            && turn.pump_count < 2
+            && turn.pump_count < self.config.auto_pump_max
             && has_interruption_marker(&turn.text);
         if retry_required || pump {
             let turn = self.turn.as_mut().expect("running turn");

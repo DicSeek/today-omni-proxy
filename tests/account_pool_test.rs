@@ -7,8 +7,8 @@ use reqwest::StatusCode;
 use serde_json::json;
 use today_codex_gateway::{
     bridge::{
-        ActorTurnEvent, NormalizedMessage, NormalizedTool, NormalizedTurnRequest, ToolChoiceSpec,
-        ToolKind, tool_mapper::ToolMapper,
+        NormalizedMessage, NormalizedTool, NormalizedTurnRequest, ToolChoiceSpec, ToolKind,
+        tool_mapper::ToolMapper,
     },
     today::{
         account_pool::AccountStatus,
@@ -179,10 +179,22 @@ async fn refresh_429_and_403_remove_accounts_from_selection() {
     MockToday::add_account(&manager, "limited", 300);
     MockToday::add_account(&manager, "expired", 300);
     MockToday::add_account(&manager, "other", 3_600);
-    let (limited, expired) = tokio::join!(
-        manager.accounts().jwt("limited"),
-        manager.accounts().jwt("expired")
+    let limited = manager.accounts().jwt("limited").await;
+    // The global breaker prevents a second identity from reaching the same egress.
+    let expired = manager.accounts().jwt("expired").await;
+    assert_eq!(
+        expired.err().unwrap().kind,
+        today_codex_gateway::today::http_client::HttpErrorKind::Unavailable
     );
+    let isolated_mock = MockToday::start(Faults {
+        expired_account: Some("expired".into()),
+        ..Faults::default()
+    })
+    .await;
+    let isolated_dir = tempfile::tempdir().unwrap();
+    let isolated = isolated_mock.manager(&isolated_mock.config(isolated_dir.path()));
+    MockToday::add_account(&isolated, "expired", 300);
+    let expired = isolated.accounts().jwt("expired").await;
     assert_eq!(
         limited.err().unwrap().status,
         Some(StatusCode::TOO_MANY_REQUESTS)
@@ -193,13 +205,10 @@ async fn refresh_429_and_403_remove_accounts_from_selection() {
     assert_eq!(limited.status, AccountStatus::Cooldown);
     assert!(limited.cooldown_until.is_some());
     assert_eq!(
-        accounts
-            .iter()
-            .find(|a| a.account_id == "expired")
-            .unwrap()
-            .status,
+        isolated.accounts().snapshots()[0].status,
         AccountStatus::AuthExpired
     );
+    manager.accounts().remove_account("expired").unwrap();
     assert_eq!(
         manager
             .accounts()
@@ -210,7 +219,7 @@ async fn refresh_429_and_403_remove_accounts_from_selection() {
 }
 
 #[tokio::test]
-async fn rejected_first_post_switches_to_a_ready_account() {
+async fn rejected_first_post_stops_without_switching_accounts() {
     let mock = MockToday::start(Faults {
         rate_limited_message_account: Some("limited".into()),
         ..Faults::default()
@@ -220,26 +229,19 @@ async fn rejected_first_post_switches_to_a_ready_account() {
     let manager = mock.manager(&mock.config(dir.path()));
     MockToday::add_account(&manager, "limited", 3_600);
     MockToday::add_account(&manager, "ready", 3_600);
-    let mut turn = manager
+    let error = manager
         .dispatch_turn(NormalizedTurnRequest {
             preferred_account_id: Some("limited".into()),
             messages: vec![NormalizedMessage::new("user", "hello")],
             ..NormalizedTurnRequest::default()
         })
         .await
-        .unwrap();
-    assert!(matches!(
-        turn.events.recv().await,
-        Some(ActorTurnEvent::TextDelta(_))
-    ));
-    assert!(matches!(
-        turn.events.recv().await,
-        Some(ActorTurnEvent::Completed { .. })
-    ));
+        .err()
+        .expect("429 should end this request");
+    assert_eq!(error.status, Some(StatusCode::TOO_MANY_REQUESTS));
     let audit = mock.audit();
-    assert_eq!(audit.requests.len(), 1);
-    assert_eq!(audit.requests[0].account_id, "ready");
-    assert_eq!(audit.registrations.len(), 2);
+    assert!(audit.requests.is_empty());
+    assert_eq!(audit.registrations.len(), 1);
     assert_eq!(
         manager
             .accounts()
