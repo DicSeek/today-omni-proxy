@@ -763,9 +763,11 @@ mod tests {
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
 
         let dir = TempDir::new().unwrap();
-        let mut config = GatewayConfig::default();
-        config.api_base_url = format!("http://{addr}");
-        config.data_dir = dir.path().to_path_buf();
+        let config = GatewayConfig {
+            api_base_url: format!("http://{addr}"),
+            data_dir: dir.path().to_path_buf(),
+            ..Default::default()
+        };
         let pool = AccountPool::open(&config, StorageMode::Plain).unwrap();
         pool.upsert_account(
             "acct",

@@ -824,7 +824,7 @@ impl TodaySessionActor {
         match event {
             WsEvent::Message(update) => {
                 let is_done = update.is_done;
-                let usage = update.usage.clone();
+                let usage = update.usage;
                 let matches = self.matches_scope(&update.scope);
                 self.apply_message(update);
                 if is_done

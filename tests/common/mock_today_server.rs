@@ -50,6 +50,9 @@ pub struct Faults {
     pub scenario: Scenario,
     pub message_delay_ms: u64,
     pub exchange_delay_ms: Option<u64>,
+    pub tools_delay_ms: Option<u64>,
+    pub late_tool_delay_ms: Option<u64>,
+    pub live_resume_ticks: bool,
     pub max_message_bytes: Option<usize>,
     pub rate_limited_account: Option<String>,
     pub rate_limited_message_account: Option<String>,
@@ -378,6 +381,9 @@ async fn tools(
     headers: HeaderMap,
     Json(payload): Json<Value>,
 ) -> StatusCode {
+    if let Some(delay_ms) = state.faults.tools_delay_ms {
+        tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+    }
     let mut data = state.data.lock().unwrap();
     if id != device(&headers)
         || !data.connected.contains_key(&id)
@@ -582,7 +588,13 @@ async fn post_message(
             } else {
                 &["codex__exec_command", "codex__apply_patch"]
             };
-            send_group(&data, &device, &mut run, capabilities);
+            send_group(
+                &data,
+                &device,
+                &mut run,
+                capabilities,
+                state.faults.late_tool_delay_ms,
+            );
             if matches!(state.faults.scenario, Scenario::SuspendedDisconnect)
                 && let Some(sender) = data.connected.get(&device).cloned()
             {
@@ -599,7 +611,11 @@ async fn post_message(
                 run.message("Partial ", "Thinking"),
             );
             let mut recovered = run.message("Partial answer recovered.", "Thinking finished");
-            recovered["runStatus"] = json!("completed");
+            recovered["runStatus"] = if state.faults.live_resume_ticks {
+                json!("running")
+            } else {
+                json!("completed")
+            };
             recovered["usage"] = json!({"inputTokens": 4, "outputTokens": 7});
             data.histories.insert(conversation_id.clone(), vec![
                 json!({"id": "other-message", "role": "assistant", "text": "LEAK_FROM_OTHER_RUN", "clientMessageId": "other", "runStatus": "completed"}),
@@ -607,9 +623,9 @@ async fn post_message(
             ]);
             data.send(&device, ServerFrame::Close);
         }
-        Scenario::Probe => send_group(&data, &device, &mut run, &["codex__probe_echo"]),
+        Scenario::Probe => send_group(&data, &device, &mut run, &["codex__probe_echo"], None),
         Scenario::ResultRejected if first => {
-            send_group(&data, &device, &mut run, &["codex__exec_command"]);
+            send_group(&data, &device, &mut run, &["codex__exec_command"], None);
         }
         Scenario::SuspendedDisconnect | Scenario::ResultRejected => {
             data.audit.uploaded_before_rebuilt = !data.audit.uploads.is_empty();
@@ -623,7 +639,7 @@ async fn post_message(
         ),
         Scenario::Pump => finish(&data, &device, &run, "Work continues [continue]"),
         Scenario::Required if !first => {
-            send_group(&data, &device, &mut run, &["codex__exec_command"])
+            send_group(&data, &device, &mut run, &["codex__exec_command"], None)
         }
         Scenario::Failed => {
             let mut scope = run.scope();
@@ -643,7 +659,13 @@ fn finish(data: &ServerData, device: &str, run: &Run, text: &str) {
     data.event(device, "chat.run_completed.v2", scope);
 }
 
-fn send_group(data: &ServerData, device: &str, run: &mut Run, capabilities: &[&str]) {
+fn send_group(
+    data: &ServerData,
+    device: &str,
+    run: &mut Run,
+    capabilities: &[&str],
+    late_tool_delay_ms: Option<u64>,
+) {
     run.group += 1;
     for (index, capability) in capabilities.iter().enumerate() {
         let id = format!("{}-{}-{index}", run.run_id, run.group);
@@ -660,7 +682,17 @@ fn send_group(data: &ServerData, device: &str, run: &mut Run, capabilities: &[&s
         frame["invocationId"] = json!(id);
         frame["capabilityId"] = json!(capability);
         frame["args"] = args;
-        data.send(device, ServerFrame::Json(frame));
+        if index > 0
+            && let Some(delay_ms) = late_tool_delay_ms
+            && let Some(sender) = data.connected.get(device).cloned()
+        {
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                let _ = sender.send(ServerFrame::Json(frame));
+            });
+        } else {
+            data.send(device, ServerFrame::Json(frame));
+        }
     }
 }
 
@@ -699,6 +731,32 @@ async fn ws_loop(mut socket: WebSocket, state: MockState, device: String) {
             json!({"type": "cloud.hello_ack"}).to_string().into(),
         ))
         .await;
+    if matches!(state.faults.scenario, Scenario::StreamingDisconnect)
+        && state.faults.live_resume_ticks
+        && state.data.lock().unwrap().audit.ws_opened >= 2
+    {
+        let emitter = state.clone();
+        let recovered_device = device.clone();
+        tokio::spawn(async move {
+            let mut text = "Partial answer recovered.".to_owned();
+            for index in 0..30 {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                text.push_str(&format!(" tick{index}"));
+                let data = emitter.data.lock().unwrap();
+                if let Some(run) = data.runs.get(&recovered_device) {
+                    data.event(
+                        &recovered_device,
+                        "chat.message_updated.v2",
+                        run.message(&text, "Thinking finished"),
+                    );
+                }
+            }
+            let data = emitter.data.lock().unwrap();
+            if let Some(run) = data.runs.get(&recovered_device) {
+                finish(&data, &recovered_device, run, &text);
+            }
+        });
+    }
     loop {
         tokio::select! {
             frame = frames.recv() => match frame {
@@ -752,7 +810,13 @@ fn handle_client_frame(state: &MockState, device: &str, frame: Value) {
                 if run.pending.remove(&id) && run.pending.is_empty() {
                     match state.faults.scenario {
                         Scenario::ToolLoop if run.group < 5 => {
-                            send_group(&data, device, &mut run, &["codex__exec_command"]);
+                            send_group(
+                                &data,
+                                device,
+                                &mut run,
+                                &["codex__exec_command"],
+                                state.faults.late_tool_delay_ms,
+                            );
                         }
                         Scenario::ToolLoop => {
                             finish(&data, device, &run, "Starting. Complete after 5 rounds.")
