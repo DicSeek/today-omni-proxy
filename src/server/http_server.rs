@@ -1,5 +1,10 @@
 use std::{
-    collections::BTreeSet, future::Future, hint::black_box, io, net::SocketAddr, time::Duration,
+    collections::BTreeSet,
+    future::Future,
+    hint::black_box,
+    io,
+    net::{IpAddr, SocketAddr},
+    time::Duration,
 };
 
 use axum::{
@@ -70,16 +75,48 @@ pub fn build_router(state: GatewayState) -> Router {
                 "Unknown API route",
             )
         })
-        .layer(middleware::from_fn_with_state(expected, authenticate));
+        .layer(middleware::from_fn_with_state(expected, authenticate))
+        .layer(middleware::from_fn_with_state(
+            state.config.host,
+            guard_v1_host,
+        ));
     Router::new()
         .route(
             "/",
             get(|| async { (StatusCode::FOUND, [(header::LOCATION, "/ui")]) }),
         )
         .route("/health", get(health))
+        .route("/health/live", get(health_live))
+        .route("/health/ready", get(health_ready))
         .nest("/v1", api)
         .merge(ui::router(state.clone()))
         .with_state(state)
+}
+
+async fn guard_v1_host(
+    State(bound_host): State<IpAddr>,
+    request: Request,
+    next: Next,
+) -> Result<Response, ApiError> {
+    if let Some(host_value) = request.headers().get(header::HOST) {
+        let raw_host = host_value.to_str().map_err(|_| {
+            ApiError::new(
+                StatusCode::FORBIDDEN,
+                "invalid_request_error",
+                "forbidden_host",
+                "Invalid Host header",
+            )
+        })?;
+        if !ui::is_allowed_host(raw_host, bound_host) {
+            return Err(ApiError::new(
+                StatusCode::FORBIDDEN,
+                "invalid_request_error",
+                "forbidden_host",
+                "Untrusted Host header",
+            ));
+        }
+    }
+    Ok(next.run(request).await)
 }
 
 async fn authenticate(
@@ -119,7 +156,78 @@ pub(super) fn matches_key(expected: &[u8; 32], key: &[u8]) -> bool {
     difference == 0
 }
 
+struct ReadinessSummary {
+    ready: bool,
+    reason: &'static str,
+    active_accounts: usize,
+    total_accounts: usize,
+    available_slots: usize,
+    max_slots_per_account: usize,
+}
+
+fn evaluate_readiness(state: &GatewayState) -> ReadinessSummary {
+    let snapshots = state.sessions.accounts().snapshots();
+    let total_accounts = snapshots.len();
+    let max_slots_per_account = state.sessions.devices().max_slots();
+    let mut active_accounts = 0usize;
+    let mut available_slots = 0usize;
+    for account in &snapshots {
+        if account.status == AccountStatus::Active {
+            active_accounts += 1;
+            let leased = state.sessions.devices().leased_count(&account.account_id);
+            let idle = state.sessions.idle_lease_count(&account.account_id);
+            available_slots += max_slots_per_account
+                .saturating_sub(leased)
+                .saturating_add(idle);
+        }
+    }
+    let (ready, reason) = if active_accounts == 0 {
+        (false, "no active Today account")
+    } else if available_slots == 0 {
+        (false, "all connector device slots are busy")
+    } else {
+        (true, "ready")
+    };
+    ReadinessSummary {
+        ready,
+        reason,
+        active_accounts,
+        total_accounts,
+        available_slots,
+        max_slots_per_account,
+    }
+}
+
+async fn health_live() -> (StatusCode, Json<Value>) {
+    (
+        StatusCode::OK,
+        Json(json!({ "status": "ok", "live": true })),
+    )
+}
+
+async fn health_ready(State(state): State<GatewayState>) -> (StatusCode, Json<Value>) {
+    let summary = evaluate_readiness(&state);
+    let status = if summary.ready {
+        StatusCode::OK
+    } else {
+        StatusCode::SERVICE_UNAVAILABLE
+    };
+    (
+        status,
+        Json(json!({
+            "status": if summary.ready { "ok" } else { "unavailable" },
+            "ready": summary.ready,
+            "reason": summary.reason,
+            "active_accounts": summary.active_accounts,
+            "total_accounts": summary.total_accounts,
+            "available_slots": summary.available_slots,
+            "max_slots_per_account": summary.max_slots_per_account
+        })),
+    )
+}
+
 async fn health(State(state): State<GatewayState>) -> Json<Value> {
+    let readiness = evaluate_readiness(&state);
     let accounts: Vec<_> = state
         .sessions
         .accounts()
@@ -140,6 +248,8 @@ async fn health(State(state): State<GatewayState>) -> Json<Value> {
         .collect();
     Json(json!({
         "status": "ok",
+        "live": true,
+        "ready": readiness.ready,
         "version": env!("CARGO_PKG_VERSION"),
         "active_sessions": state.sessions.session_count(),
         "accounts": accounts

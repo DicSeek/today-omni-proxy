@@ -183,9 +183,9 @@ async fn ui_enforces_csrf_and_dns_rebinding_and_non_loopback_guards() {
     let mock = MockToday::start(Faults::default()).await;
     let dir = TempDir::new().unwrap();
     let mut cfg = mock.config(dir.path());
+    let manager = mock.manager(&cfg);
     cfg.host = IpAddr::V4(Ipv4Addr::UNSPECIFIED);
     cfg.api_key = None;
-    let manager = mock.manager(&cfg);
     let app_no_key = build_router(GatewayState::new(cfg.clone(), manager));
     let listener1 = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr1 = listener1.local_addr().unwrap();

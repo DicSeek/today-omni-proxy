@@ -30,7 +30,7 @@
 3. **WS 生命周期与 HTTP 请求彻底解耦**：引入常驻的 `TodaySessionActor` 管理单条对话的 WebSocket 连接与挂起态，彻底消灭「HTTP 流结束 / `for await` break 误杀 WS」的结构性缺陷。
 4. **Codex 场景专项对齐**：完整支持 **120ms 并行工具合批**、`invocation.progress` 长命令保活、**`custom` 自由格式工具（如 `apply_patch`）双向映射**、流式 `reasoning` 思考摘要、以及 `prompt_cache_key` 会话隔离。
 5. **抗限流与抗大包**：同会话工具循环走 WS 原地 `invocation.result` 零重放；首轮或断线重建上下文超过阈值时自动通过 `POST /v1/files` 附件旁路规避 HTTP 413/400；多账号池按 `accountId` 串行化模型切换互斥锁，防止并发切模型互踩。
-6. **内置真机协议探针**：提供 `probe-tools` 命令，3 秒实测验证上游私有接口与设备工具回调是否可用，第一时间感知上游协议变更。
+6. **内置真机协议探针**：提供 `probe-tools` 命令，实测验证上游私有接口与设备工具回调是否可用（默认 30 秒超时，通常约 30–35 秒内完成，取决于上游响应与超时配置），第一时间感知上游协议变更。
 
 ---
 
@@ -40,7 +40,7 @@
 
 | 维度 | 选型 | 选型理由 |
 | :--- | :--- | :--- |
-| 语言与运行时 | **Rust（Edition 2024）+ `tokio`** | 单二进制极低内存常驻（约 5–15 MB）；代数类型 `enum` + `tokio::select!` + `tokio::sync::Mutex` 将 WS 挂起态、120ms 合批与并发锁在编译期锁死，彻底消灭悬空定时器与隐式断流问题。 |
+| 语言与运行时 | **Rust（Edition 2024）+ `tokio`** | 单二进制原生编译，低运行时开销；代数类型 `enum` + `tokio::select!` + `tokio::sync::Mutex` 将 WS 挂起态、120ms 合批与并发锁状态显式建模，消除悬空定时器与隐式断流问题。 |
 | 本地 HTTP 网关 | **`axum 0.8` + `tokio-stream`** | 原生支持 SSE 流式输出（`/v1/responses`、`/v1/chat/completions`）、JSON 与 multipart，同时可直接承载测试期本地 Mock Today HTTPS/WSS 服务端。 |
 | 上游 HTTP / WSS | **`reqwest 0.12` + `tokio-tungstenite 0.26`（纯 `rustls` + `ring`）** | 全链路纯 Rust TLS（零 OpenSSL / CMake 编译依赖），完整掌控自定义请求头、multipart 文件上传、ping/pong 与 WS 帧双向收发。 |
 | 序列化与 CLI | **`serde` / `serde_json` + `clap 4`** | 强类型校验协议帧与 Responses 事件联合体，动态 JSON Schema 借 `serde_json::Value` 灵活清洗；`clap` 提供零样板子命令体验。 |
@@ -238,7 +238,7 @@ sequenceDiagram
 ### 5.1 `/v1/responses` 协议全量映射规范
 
 1. **会话归属定位（`sessionKey` 解析优先级）**：
-   1. 优先匹配本次 `input` 中 `function_call_output` / `custom_tool_call_output` 的 `call_id` → 直接精确命中正在挂起的 `TodaySessionActor`（**100% 精准，不受 Codex 是否传 `previous_response_id` 影响**）；
+   1. 优先匹配本次 `input` 中 `function_call_output` / `custom_tool_call_output` 的 `call_id` → 直接精确命中正在挂起的 `TodaySessionActor`（不受 Codex 是否传 `previous_response_id` 影响）；
    2. 其次匹配 `previous_response_id` 对应的 Actor；
    3. 再次匹配请求体 `prompt_cache_key` 或请求头 `session_id`；
    4. 若均无命中，新建独立 `TodaySessionActor` 并在上游创建 `new_task`。
@@ -334,7 +334,7 @@ today-omni-proxy/
 │   │   └── chat_adapter.rs                  # 兼容 /v1/chat/completions（SSE + 非流式）
 │   └── diagnostics/
 │       ├── mod.rs
-│       └── probe_tools.rs                   # 真实账号 3 秒端到端原生设备工具自检探针
+│       └── probe_tools.rs                   # 真实账号端到端原生设备工具自检探针（默认 30s 超时）
 └── tests/
     ├── common/
     │   └── mock_today_server.rs             # 完整本地 Mock Today HTTP + WS 服务端（可编程故障注入）
@@ -364,7 +364,7 @@ env_key = "TODAY_GW_API_KEY"
 CLI 与图形化管理工作流：
 1. **双击 `today-gw.exe`（无参数启动）**：自动监听 `127.0.0.1:8787` 并在浏览器打开 `http://127.0.0.1:8787/ui` 管理页（启动失败时提示按回车退出，避免闪退），可在页面完成 OTP/Cookie/桌面端导入、额度刷新、探针自检与 Codex 配置复制。
 2. `today-gw login`（手机号收验证码登录，或 `today-gw cookie` 粘贴浏览器 Cookie）
-3. `today-gw probe-tools`（用真实账号 3 秒验证线上设备注册、工具上报、WS `invocation.request` 与字符串 `invocation.result` 闭环）
+3. `today-gw probe-tools`（用真实账号端到端验证线上设备注册、工具上报、WS `invocation.request` 与字符串 `invocation.result` 闭环，默认 30s 超时）
 4. `today-gw serve`（启动本地网关并暴露 `/v1/responses` + `/v1/chat/completions` + `/v1/models` + `/health` + `/ui`，可选 `--open-ui` 自动打开管理页）
 
 ---

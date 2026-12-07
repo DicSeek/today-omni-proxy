@@ -31,6 +31,7 @@ struct DeviceSlot {
 struct Devices {
     slots: BTreeMap<String, Vec<DeviceSlot>>,
     leased: HashSet<(String, usize)>,
+    draining: HashSet<String>,
 }
 
 struct PoolInner {
@@ -89,6 +90,7 @@ impl DevicePool {
             devices: Mutex::new(Devices {
                 slots,
                 leased: HashSet::new(),
+                draining: HashSet::new(),
             }),
             store,
             http,
@@ -98,8 +100,30 @@ impl DevicePool {
         })))
     }
 
+    pub fn max_slots(&self) -> usize {
+        self.0.max_slots
+    }
+
+    pub fn leased_count(&self, account_id: &str) -> usize {
+        self.0
+            .devices
+            .lock()
+            .unwrap()
+            .leased
+            .iter()
+            .filter(|(id, _)| id == account_id)
+            .count()
+    }
+
+    pub fn is_draining(&self, account_id: &str) -> bool {
+        self.0.devices.lock().unwrap().draining.contains(account_id)
+    }
+
     pub fn snapshots(&self, account_id: &str) -> Vec<DeviceSnapshot> {
         let devices = self.0.devices.lock().unwrap();
+        if devices.draining.contains(account_id) {
+            return Vec::new();
+        }
         devices
             .slots
             .get(account_id)
@@ -117,15 +141,19 @@ impl DevicePool {
 
     pub fn remove_account(&self, account_id: &str) -> Result<(), TodayHttpError> {
         let mut devices = self.0.devices.lock().unwrap();
-        let removed = devices.slots.remove(account_id).is_some();
-        let before = devices.leased.len();
-        devices.leased.retain(|(id, _)| id != account_id);
-        let released = devices.leased.len() < before;
+        let has_active_lease = devices.leased.iter().any(|(id, _)| id == account_id);
+        let removed = if has_active_lease {
+            devices.draining.insert(account_id.to_owned());
+            false
+        } else {
+            devices.draining.remove(account_id);
+            devices.slots.remove(account_id).is_some()
+        };
         if removed {
             self.0.store.save(&devices.slots).map_err(storage_error)?;
         }
         drop(devices);
-        if released {
+        if has_active_lease {
             self.0.slot_released.notify_waiters();
         }
         Ok(())
@@ -164,6 +192,9 @@ impl DevicePool {
     ) -> Result<Option<DeviceLease>, TodayHttpError> {
         let (index, id) = {
             let mut devices = self.0.devices.lock().unwrap();
+            if devices.draining.contains(account_id) {
+                return Err(account_removed_error());
+            }
             let slots = devices
                 .slots
                 .get(account_id)
@@ -209,7 +240,8 @@ impl DevicePool {
                 if slots.len() <= index {
                     slots.resize_with(index + 1, DeviceSlot::default);
                 }
-                slots[index] = DeviceSlot {
+                let slot = slots.get_mut(index).ok_or_else(account_removed_error)?;
+                *slot = DeviceSlot {
                     id: Some(id.clone()),
                     synced_hash: None,
                 };
@@ -268,15 +300,24 @@ impl LeaseReservation {
         let _guard = self.catalog_lock.lock().await;
         let pool = &self.pool;
         let index = self.index;
-        let old_hash = pool.0.devices.lock().unwrap().slots[&self.account_id][index]
-            .synced_hash
-            .clone();
+        let old_hash = {
+            let devices = pool.0.devices.lock().unwrap();
+            if devices.draining.contains(&self.account_id) {
+                return Err(account_removed_error());
+            }
+            devices
+                .slots
+                .get(&self.account_id)
+                .and_then(|slots| slots.get(index))
+                .and_then(|slot| slot.synced_hash.clone())
+        };
         if old_hash.as_deref() == Some(&mapper.tools_hash) {
             return Ok(());
         }
         if old_hash.is_some() {
             self.update_slots(|slots| {
-                slots[index].synced_hash = None;
+                let slot = slots.get_mut(index).ok_or_else(account_removed_error)?;
+                slot.synced_hash = None;
                 Ok(())
             })?;
         }
@@ -302,7 +343,8 @@ impl LeaseReservation {
             .put_device_tools(jwt, device_id, &catalog)
             .await?;
         self.update_slots(|slots| {
-            slots[index].synced_hash = Some(mapper.tools_hash.clone());
+            let slot = slots.get_mut(index).ok_or_else(account_removed_error)?;
+            slot.synced_hash = Some(mapper.tools_hash.clone());
             Ok(())
         })
     }
@@ -313,6 +355,9 @@ impl LeaseReservation {
     ) -> Result<(), TodayHttpError> {
         let pool = &self.pool;
         let mut devices = pool.0.devices.lock().unwrap();
+        if devices.draining.contains(&self.account_id) {
+            return Err(account_removed_error());
+        }
         let mut next = devices.slots.clone();
         change(next.entry(self.account_id.clone()).or_default())?;
         pool.0.store.save(&next).map_err(storage_error)?;
@@ -321,15 +366,24 @@ impl LeaseReservation {
     }
 }
 
+fn account_removed_error() -> TodayHttpError {
+    TodayHttpError::new(HttpErrorKind::Unavailable, "Today account was removed")
+}
+
 impl Drop for LeaseReservation {
     fn drop(&mut self) {
-        self.pool
-            .0
-            .devices
-            .lock()
-            .unwrap()
+        let mut devices = self.pool.0.devices.lock().unwrap();
+        devices
             .leased
             .remove(&(self.account_id.clone(), self.index));
+        let still_leased = devices.leased.iter().any(|(id, _)| id == &self.account_id);
+        if !still_leased
+            && devices.draining.remove(&self.account_id)
+            && devices.slots.remove(&self.account_id).is_some()
+        {
+            let _ = self.pool.0.store.save(&devices.slots);
+        }
+        drop(devices);
         self.pool.0.slot_released.notify_waiters();
     }
 }

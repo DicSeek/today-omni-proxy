@@ -4,9 +4,9 @@
 
 - `/v1/responses` 支持 SSE、非流式 JSON、思考摘要、并行函数调用和 `apply_patch` 等自由格式工具。多行工具输入按原文传递。
 - `/v1/chat/completions` 支持流式和非流式工具调用，并通过 `reasoning_content` 返回思考内容。
-- `/v1/models` 汇总内置模型别名、完整 `model.*` ID 和账号池已记录的可用模型。`/health` 返回脱敏的会话、账号、配额和设备状态。
-- `/ui` 提供零外部依赖的极简中文 Web 管理页（支持账号登录/导入/删除、额度刷新、3 秒 `probe-tools` 探针自检与 Codex 配置一键复制），双击 `today-gw.exe` 可直接启动网关并自动打开管理页。
-- 多轮调用在同一个 Today 会话内复用 WebSocket。网关支持流中补帧、挂起断线重建、多账号调度和 JWT 后台预刷新。
+- `/v1/models` 汇总内置模型别名、完整 `model.*` ID 和账号池已记录的可用模型。`/health`、`/health/live`、`/health/ready` 分别提供综合状态、进程存活探针与就绪状态（含活跃账号与设备槽位检查）。
+- `/ui` 提供零外部依赖的极简中文 Web 管理页（支持账号登录/导入/删除、额度刷新、`probe-tools` 端到端探针自检（默认 30 秒超时，取决于上游响应）与 Codex 配置一键复制），双击 `today-gw.exe` 可直接启动网关并自动打开管理页。
+- 多轮调用在同一个 Today 会话内复用 WebSocket。网关支持流中补帧、挂起断线重建、多账号调度、JWT 后台预刷新以及 SSE 15 秒低频注释心跳（仅用于传输保活，是否重置特定客户端空闲超时以实测为准）。
 
 项目以 **GNU General Public License v3.0 only**（`GPL-3.0-only`）发布，完整条款见 [LICENSE](LICENSE)。
 
@@ -64,7 +64,24 @@ today-gw serve --open-ui
 today-gw serve --host 127.0.0.1 --port 8787 --data-dir '<数据目录>'
 ```
 
-`serve` 也接受 `--api-key`。启用鉴权后，`/v1/*` 接受 `Authorization: Bearer <key>` 或 `x-api-key: <key>`。`/health` 可直接查询。按 `Ctrl+C` 停机时，网关关闭活跃会话、停止 JWT 预刷新并释放设备槽位。
+`serve` 也接受 `--api-key`。启用鉴权后，`/v1/*` 接受 `Authorization: Bearer <key>` 或 `x-api-key: <key>`。**安全约束**：当绑定非回环地址（非 `127.0.0.1` / `localhost` / `::1`）时必须配置 `API_KEY`，否则拒绝启动；`/v1/*` 与 `/ui/*` 均启用 Host 白名单守卫防 DNS rebinding。`/health`、`/health/live`、`/health/ready` 可直接查询。按 `Ctrl+C` 停机时，网关关闭活跃会话、停止 JWT 预刷新并释放设备槽位。
+
+账号池持久化（`accounts.json`）已支持跨进程文件锁合并与约 2 秒周期的自动热加载，通过 CLI 或管理页增删账号无需重启 `serve` 即可生效。
+
+## OpenAI / Codex API 能力支持矩阵
+
+| 能力 / 字段 | 支持状态 | 说明与边界 |
+| :--- | :--- | :--- |
+| `POST /v1/responses`（流式 SSE / 非流式） | 已支持 | 完整序列号状态机、`reasoning` 摘要、原生多轮工具循环、并行工具合批、`custom`（`apply_patch`）、断线重建 |
+| `POST /v1/chat/completions`（流式 / 非流式） | 已支持 | 归一化到同一 `TodaySessionActor` 引擎，支持工具调用与 `reasoning_content` |
+| `GET /v1/models` | 已支持 | 汇总内置别名与账号池已探测模型 |
+| `GET /health` / `/health/live` / `/health/ready` | 已支持 | `/health/live` 恒返回 200；`/health/ready` 仅在存在 Active 账号且有可用/可抢占槽位时返回 200（否则 503） |
+| SSE 15s 注释心跳（`: keepalive`） | 已支持 | 仅用于传输保活，是否重置特定客户端空闲超时以实测为准 |
+| `ENABLE_DSML_FALLBACK` / `ENABLE_AUTO_PUMP` | 默认关闭 | 可按需开启；开启 DSML fallback 时，模型回复中的示例代码块可能被误解析为工具调用 |
+| `parallel_tool_calls=false` | 忽略（上游不可控） | 上游协议由云端自主决定是否并行下发工具，网关无法强制关闭并行 |
+| `max_output_tokens` / `stream_options.include_usage` | 忽略（上游不支持） | 上游消息协议未暴露对应透传参数 |
+| 多模态输入（图片 / 音频等） | 不支持 | 当前仅支持文本内容与工具调用/结果 |
+| `POST /v1/responses/compact` | 未实现 | Codex 自定义 provider 默认走本地上下文压缩，当前按需观察暂未实现 |
 
 ## 接入 Codex
 
@@ -117,7 +134,7 @@ codex -c model_provider=today -c model=deepseek-v4.1-flash
 | `x-today-recovery: rebuilt` | 工具调用挂起期间连接丢失。网关重建了上游会话，并用已有上下文和本轮工具结果继续任务。 |
 | `x-today-recovery: l1_backfill` | 流中断线后，网关重新连接并通过消息历史补齐漏帧。非流式响应可在结束时写入恢复头。SSE 响应头发出后发生的恢复会继续投递 SSE 事件，响应头已固定。 |
 | `401 invalid_api_key` | 核对 Codex 配置的 `env_key`、客户端进程的环境变量和网关密钥。 |
-| `auth_expired` 或账号不可用 | 用原标签重新登录或导入 Cookie，然后查看 `status --refresh-quota`。网关运行时重新导入的账号可在重启后加载。 |
+| `auth_expired` 或账号不可用 | 用原标签重新登录或导入 Cookie，然后查看 `status --refresh-quota`。`accounts.json` 支持跨进程文件锁合并，网关运行时重新导入的账号会自动热加载生效。 |
 | 配额不足或冷却 | 用 `status --refresh-quota --json` 检查额度进度、重置时间与账号状态。 |
 | 工具无回调或超时 | 运行 `probe-tools --account <标签> --model <模型> --timeout-sec 10 --json`，按报告中的失败阶段检查 JWT、设备注册、WebSocket 或工具结果回传。 |
 | 流式请求失败 | 检查 Responses 的 `response.failed` 或 Chat SSE 中的 `error`。`/health` 可确认网关及账号池状态。 |

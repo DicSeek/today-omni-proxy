@@ -20,7 +20,6 @@ use today_codex_gateway::{
 };
 
 #[tokio::test]
-#[ignore = "pending WP4: F08"]
 async fn f08_removing_account_during_inflight_tool_catalog_sync_does_not_panic() {
     let dir = tempfile::tempdir().unwrap();
     let mock = MockToday::start(Faults {
@@ -73,7 +72,6 @@ async fn f08_removing_account_during_inflight_tool_catalog_sync_does_not_panic()
 }
 
 #[tokio::test]
-#[ignore = "pending WP4: F09"]
 async fn f09_untrusted_host_returns_403_on_v1_responses() {
     let gw = Gateway::start(Scenario::Simple).await;
     let response = gw
@@ -91,7 +89,6 @@ async fn f09_untrusted_host_returns_403_on_v1_responses() {
 }
 
 #[test]
-#[ignore = "pending WP4: F09"]
 fn f09_non_loopback_without_api_key_is_rejected() {
     let config = GatewayConfig {
         host: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
@@ -105,7 +102,6 @@ fn f09_non_loopback_without_api_key_is_rejected() {
 }
 
 #[test]
-#[ignore = "pending WP4: schema"]
 fn schema_clean_preserves_dollar_id_in_data_keywords() {
     let schema = json!({
         "type": "object",
@@ -133,4 +129,101 @@ fn schema_clean_preserves_dollar_id_in_data_keywords() {
         cleaned["properties"]["examples_val"]["examples"][0]["$id"],
         "literal-example"
     );
+}
+
+#[tokio::test]
+async fn f08_draining_blocks_new_acquires_and_cleans_up_on_last_release() {
+    let dir = tempfile::tempdir().unwrap();
+    let mock = MockToday::start(Faults::default()).await;
+    let config = mock.config(dir.path());
+    let manager = mock.manager(&config);
+    MockToday::add_account(&manager, "acct", 3_600);
+
+    let jwt = manager.accounts().jwt("acct").await.unwrap();
+    let lease = manager
+        .devices()
+        .acquire("acct", &jwt, "hash-a")
+        .await
+        .unwrap();
+
+    manager.devices().remove_account("acct").unwrap();
+    assert!(manager.devices().is_draining("acct"));
+    assert!(manager.devices().snapshots("acct").is_empty());
+
+    let err = match manager.devices().try_acquire("acct", &jwt, "hash-b").await {
+        Ok(_) => panic!("draining account must reject new device acquisitions"),
+        Err(err) => err,
+    };
+    assert!(err.to_string().contains("removed"));
+
+    drop(lease);
+    assert!(!manager.devices().is_draining("acct"));
+    assert!(manager.devices().snapshots("acct").is_empty());
+    let raw = std::fs::read_to_string(dir.path().join("devices.json")).unwrap();
+    assert!(!raw.contains("\"acct\""));
+    manager.shutdown().await;
+}
+
+#[tokio::test]
+async fn health_live_and_ready_reflect_account_and_slot_availability() {
+    let gw = Gateway::configure(Scenario::Simple, "acct", |cfg| {
+        cfg.max_devices_per_account = 1;
+    })
+    .await;
+
+    let live: Value = gw
+        .client
+        .get(gw.url("/health/live"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(live["status"], "ok");
+    assert_eq!(live["live"], true);
+
+    let ready_resp = gw.client.get(gw.url("/health/ready")).send().await.unwrap();
+    assert_eq!(ready_resp.status().as_u16(), 200);
+    let ready_body: Value = ready_resp.json().await.unwrap();
+    assert_eq!(ready_body["ready"], true);
+    assert_eq!(ready_body["active_accounts"], 1);
+    assert_eq!(ready_body["available_slots"], 1);
+
+    let health_body: Value = gw
+        .client
+        .get(gw.url("/health"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(health_body["live"], true);
+    assert_eq!(health_body["ready"], true);
+
+    // Exhaust the single slot so readiness becomes 503
+    let jwt = gw.manager.accounts().jwt("acct").await.unwrap();
+    let lease = gw
+        .manager
+        .devices()
+        .acquire("acct", &jwt, "hash-busy")
+        .await
+        .unwrap();
+    let busy_resp = gw.client.get(gw.url("/health/ready")).send().await.unwrap();
+    assert_eq!(busy_resp.status().as_u16(), 503);
+    let busy_body: Value = busy_resp.json().await.unwrap();
+    assert_eq!(busy_body["ready"], false);
+    assert_eq!(busy_body["available_slots"], 0);
+    drop(lease);
+
+    // Remove the only account -> 503 no active account
+    gw.manager.accounts().remove_account("acct").unwrap();
+    let no_acct_resp = gw.client.get(gw.url("/health/ready")).send().await.unwrap();
+    assert_eq!(no_acct_resp.status().as_u16(), 503);
+    let no_acct_body: Value = no_acct_resp.json().await.unwrap();
+    assert_eq!(no_acct_body["ready"], false);
+    assert_eq!(no_acct_body["active_accounts"], 0);
+
+    gw.server.shutdown().await.unwrap();
 }

@@ -278,6 +278,17 @@ impl SessionManager {
         self.0.routes.lock().unwrap().actors.len()
     }
 
+    pub fn idle_lease_count(&self, account_id: &str) -> usize {
+        self.0
+            .routes
+            .lock()
+            .unwrap()
+            .idle_leases
+            .values()
+            .filter(|lease| lease.account_id == account_id)
+            .count()
+    }
+
     pub(crate) fn pending_tool_calls<'a>(
         &self,
         ids: impl IntoIterator<Item = &'a str>,
@@ -962,23 +973,27 @@ impl TodaySessionActor {
 
     async fn ensure_connected(&mut self, preferred: Option<&str>) -> Result<(), TodayHttpError> {
         let mapper = self.mapper.as_ref().expect("turn has a tool mapper");
-        if let Some(lease) = &mut self.binding {
-            let result = async {
-                let jwt = self.accounts.jwt(lease.account_id()).await?;
-                if self.ws.as_ref().is_none_or(TodayWsClient::is_closed) {
-                    self.ws = Some(
-                        TodayWsClient::connect(&self.config, &self.http, &jwt, lease.device_id())
-                            .await?,
-                    );
-                }
-                lease.sync_tools(&jwt, mapper).await
+        if let Some(mut lease) = self.binding.take() {
+            let account_id = lease.account_id().to_owned();
+            let mut jwt = self.accounts.jwt(&account_id).await?;
+            if self.ws.as_ref().is_none_or(TodayWsClient::is_closed) {
+                let device_id = lease.device_id().to_owned();
+                let ws = connect_ws_with_retry(
+                    &self.config,
+                    &self.http,
+                    &self.accounts,
+                    &account_id,
+                    &mut jwt,
+                    &device_id,
+                )
+                .await?;
+                self.ws = Some(ws);
             }
-            .await;
-            if let Err(error) = &result {
-                self.accounts
-                    .record_request_error(lease.account_id(), error)?;
-            }
-            return result;
+            let res =
+                sync_tools_with_retry(&self.accounts, &account_id, &mut jwt, &mut lease, mapper)
+                    .await;
+            self.binding = Some(lease);
+            return res;
         }
         let wait_deadline =
             Instant::now() + Duration::from_millis(self.config.device_acquire_wait_ms);
@@ -993,14 +1008,15 @@ impl TodaySessionActor {
             let mut any_busy = false;
             let mut failure: Option<TodayHttpError> = None;
             for account in accounts {
-                let jwt = match self.accounts.jwt(&account).await {
+                let mut jwt = match self.accounts.jwt(&account).await {
                     Ok(jwt) => jwt,
                     Err(error) => {
-                        self.accounts.record_request_error(&account, &error)?;
+                        let _ = self.accounts.record_request_error(&account, &error);
                         failure = Some(error);
                         continue;
                     }
                 };
+                let mut retried_acquire = false;
                 let acquired = loop {
                     match self
                         .devices
@@ -1015,8 +1031,21 @@ impl TodaySessionActor {
                             any_busy = true;
                             break Ok(None);
                         }
+                        Err(error)
+                            if error.status == Some(StatusCode::UNAUTHORIZED)
+                                && !retried_acquire =>
+                        {
+                            retried_acquire = true;
+                            match self.accounts.refresh_on_unauthorized(&account, &jwt).await {
+                                Ok(new_jwt) => jwt = new_jwt,
+                                Err(refresh_err) => {
+                                    failure = Some(refresh_err);
+                                    break Err(());
+                                }
+                            }
+                        }
                         Err(error) => {
-                            self.accounts.record_request_error(&account, &error)?;
+                            record_auth_or_request_error(&self.accounts, &account, &error);
                             failure = Some(error);
                             break Err(());
                         }
@@ -1025,25 +1054,33 @@ impl TodaySessionActor {
                 let Ok(Some(mut lease)) = acquired else {
                     continue;
                 };
-                let attempt = async {
-                    let ws =
-                        TodayWsClient::connect(&self.config, &self.http, &jwt, lease.device_id())
-                            .await?;
-                    lease.sync_tools(&jwt, mapper).await?;
-                    Ok((lease, ws))
-                }
-                .await;
-                match attempt {
-                    Ok((lease, ws)) => {
-                        self.binding = Some(lease);
-                        self.ws = Some(ws);
-                        return Ok(());
-                    }
+                let device_id = lease.device_id().to_owned();
+                let ws = match connect_ws_with_retry(
+                    &self.config,
+                    &self.http,
+                    &self.accounts,
+                    &account,
+                    &mut jwt,
+                    &device_id,
+                )
+                .await
+                {
+                    Ok(ws) => ws,
                     Err(error) => {
-                        self.accounts.record_request_error(&account, &error)?;
                         failure = Some(error);
+                        continue;
                     }
+                };
+                if let Err(error) =
+                    sync_tools_with_retry(&self.accounts, &account, &mut jwt, &mut lease, mapper)
+                        .await
+                {
+                    failure = Some(error);
+                    continue;
                 }
+                self.binding = Some(lease);
+                self.ws = Some(ws);
+                return Ok(());
             }
             if !any_busy {
                 return Err(failure.unwrap_or_else(|| {
@@ -1532,25 +1569,41 @@ impl TodaySessionActor {
                 ));
             }
             turn.backfill_reconnects += 1;
+            let mapper = self.mapper.as_ref().expect("turn has a mapper");
+            let mut lease = self.binding.take().expect("streaming connector");
+            let conversation = self
+                .conversation_id
+                .as_deref()
+                .ok_or_else(|| actor_error("Today run has no conversation cursor for backfill"));
             let recovered = tokio::time::timeout_at(deadline, async {
-                let lease = self.binding.as_mut().expect("streaming connector");
-                let conversation = self.conversation_id.as_deref().ok_or_else(|| {
-                    actor_error("Today run has no conversation cursor for backfill")
-                })?;
-                let jwt = self.accounts.jwt(lease.account_id()).await?;
-                let device_id = lease.device_id();
-                let (ws, history) = tokio::join!(
-                    TodayWsClient::connect(&self.config, &self.http, &jwt, device_id),
-                    self.http
-                        .list_conversation_messages(&jwt, device_id, conversation),
-                );
-                let ws = ws?;
-                lease
-                    .sync_tools(&jwt, self.mapper.as_ref().expect("turn has a mapper"))
+                let conversation = conversation?;
+                let account_id = lease.account_id().to_owned();
+                let device_id = lease.device_id().to_owned();
+                let mut jwt = self.accounts.jwt(&account_id).await?;
+                let ws = connect_ws_with_retry(
+                    &self.config,
+                    &self.http,
+                    &self.accounts,
+                    &account_id,
+                    &mut jwt,
+                    &device_id,
+                )
+                .await?;
+                sync_tools_with_retry(&self.accounts, &account_id, &mut jwt, &mut lease, mapper)
                     .await?;
+                let history = list_messages_with_retry(
+                    &self.http,
+                    &self.accounts,
+                    &account_id,
+                    &mut jwt,
+                    &device_id,
+                    conversation,
+                )
+                .await;
                 Ok::<_, TodayHttpError>((ws, history))
             })
             .await;
+            self.binding = Some(lease);
             match recovered {
                 Ok(Ok((ws, history))) => {
                     self.ws = Some(ws);
@@ -1579,15 +1632,25 @@ impl TodaySessionActor {
         let Some(conversation) = &self.conversation_id else {
             return Ok(());
         };
+        let account_id = lease.account_id().to_owned();
+        let device_id = lease.device_id().to_owned();
         let deadline = self.turn.as_ref().expect("backfill has a turn").deadline;
         let history = tokio::time::timeout_at(deadline, async {
-            let jwt = self.accounts.jwt(lease.account_id()).await?;
-            self.http
-                .list_conversation_messages(&jwt, lease.device_id(), conversation)
-                .await
+            let mut jwt = self.accounts.jwt(&account_id).await?;
+            Ok::<_, TodayHttpError>(
+                list_messages_with_retry(
+                    &self.http,
+                    &self.accounts,
+                    &account_id,
+                    &mut jwt,
+                    &device_id,
+                    conversation,
+                )
+                .await,
+            )
         })
         .await
-        .map_err(|_| actor_error("Today history backfill timed out"))?;
+        .map_err(|_| actor_error("Today history backfill timed out"))??;
         let added = self.receive_backfill(history).await?;
         if self.state == ActorState::Streaming
             && let Some(turn) = &mut self.turn
@@ -2098,6 +2161,86 @@ async fn wait_for(at: Option<Instant>) {
 
 fn after(ms: u64) -> Instant {
     Instant::now() + Duration::from_millis(ms)
+}
+
+fn record_auth_or_request_error(accounts: &AccountPool, account_id: &str, error: &TodayHttpError) {
+    if error.status == Some(StatusCode::UNAUTHORIZED) {
+        let _ = accounts.mark_auth_expired(account_id, error);
+    } else {
+        let _ = accounts.record_request_error(account_id, error);
+    }
+}
+
+async fn connect_ws_with_retry(
+    config: &GatewayConfig,
+    http: &TodayHttpClient,
+    accounts: &AccountPool,
+    account_id: &str,
+    jwt: &mut String,
+    device_id: &str,
+) -> Result<TodayWsClient, TodayHttpError> {
+    match TodayWsClient::connect(config, http, jwt, device_id).await {
+        Ok(ws) => Ok(ws),
+        Err(error) if error.status == Some(StatusCode::UNAUTHORIZED) => {
+            *jwt = accounts.refresh_on_unauthorized(account_id, jwt).await?;
+            TodayWsClient::connect(config, http, jwt, device_id)
+                .await
+                .inspect_err(|err2| record_auth_or_request_error(accounts, account_id, err2))
+        }
+        Err(error) => {
+            let _ = accounts.record_request_error(account_id, &error);
+            Err(error)
+        }
+    }
+}
+
+async fn sync_tools_with_retry(
+    accounts: &AccountPool,
+    account_id: &str,
+    jwt: &mut String,
+    lease: &mut DeviceLease,
+    mapper: &ToolMapper,
+) -> Result<(), TodayHttpError> {
+    match lease.sync_tools(jwt, mapper).await {
+        Ok(()) => Ok(()),
+        Err(error) if error.status == Some(StatusCode::UNAUTHORIZED) => {
+            *jwt = accounts.refresh_on_unauthorized(account_id, jwt).await?;
+            lease
+                .sync_tools(jwt, mapper)
+                .await
+                .inspect_err(|err2| record_auth_or_request_error(accounts, account_id, err2))
+        }
+        Err(error) => {
+            let _ = accounts.record_request_error(account_id, &error);
+            Err(error)
+        }
+    }
+}
+
+async fn list_messages_with_retry(
+    http: &TodayHttpClient,
+    accounts: &AccountPool,
+    account_id: &str,
+    jwt: &mut String,
+    device_id: &str,
+    conversation_id: &str,
+) -> Result<Vec<Value>, TodayHttpError> {
+    match http
+        .list_conversation_messages(jwt, device_id, conversation_id)
+        .await
+    {
+        Ok(history) => Ok(history),
+        Err(error) if error.status == Some(StatusCode::UNAUTHORIZED) => {
+            *jwt = accounts.refresh_on_unauthorized(account_id, jwt).await?;
+            http.list_conversation_messages(jwt, device_id, conversation_id)
+                .await
+                .inspect_err(|err2| record_auth_or_request_error(accounts, account_id, err2))
+        }
+        Err(error) => {
+            let _ = accounts.record_request_error(account_id, &error);
+            Err(error)
+        }
+    }
 }
 
 fn actor_error(message: &str) -> TodayHttpError {

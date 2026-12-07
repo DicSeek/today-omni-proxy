@@ -348,6 +348,7 @@ impl AccountPool {
             removed_key = Some(subject_key(id, Some(record)));
             record.deleted = true;
             record.revision = record.revision.saturating_add(1).max(1);
+            record.session_cookie = SessionCookie::default();
             record.jwt = None;
             record.expires_at = None;
             record.user_id = None;
@@ -466,10 +467,9 @@ impl AccountPool {
                     {
                         return false;
                     }
-                    record.state.available_models.is_empty()
-                        || refreshed
-                            .get(&key)
-                            .is_none_or(|instant| instant.elapsed() >= ttl)
+                    refreshed
+                        .get(&key)
+                        .is_none_or(|instant| instant.elapsed() >= ttl)
                 })
                 .map(|(id, _)| id.clone())
                 .collect()
@@ -1082,7 +1082,12 @@ impl AccountPool {
                 }
                 Err(error) => {
                     apply_failure(&mut record.state, error, true);
-                    if expire_on_failure && record.state.available(Utc::now()) {
+                    if expire_on_failure
+                        && matches!(
+                            error.status,
+                            Some(StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN)
+                        )
+                    {
                         record.state.status = AccountStatus::AuthExpired;
                         record.state.cooldown_until = None;
                         record.state.status_reason = Some(redact_text(&error.to_string()));
@@ -1294,5 +1299,86 @@ mod tests {
         assert_eq!(pool.resolve_model_id("custom-new"), "model.custom-new");
 
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn refresh_on_unauthorized_does_not_expire_account_on_transient_5xx() {
+        let app = Router::new().route(
+            "/api/token",
+            axum::routing::post(|| async {
+                (
+                    StatusCode::BAD_GATEWAY,
+                    Json(json!({ "error": "upstream bad gateway" })),
+                )
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let dir = TempDir::new().unwrap();
+        let config = GatewayConfig {
+            auth_base_url: format!("http://{addr}"),
+            data_dir: dir.path().to_path_buf(),
+            ..Default::default()
+        };
+        let pool = AccountPool::open(&config, StorageMode::Plain).unwrap();
+        pool.upsert_account(
+            "acct",
+            crate::today::auth::parse_session_cookie_input("better-auth.session_token=tok")
+                .unwrap(),
+            Some(JwtCredential {
+                token: "old-jwt".into(),
+                expires_at: Utc::now() + TimeDelta::hours(1),
+            }),
+        )
+        .unwrap();
+
+        let err = pool
+            .refresh_on_unauthorized("acct", "old-jwt")
+            .await
+            .unwrap_err();
+        assert_eq!(err.status, Some(StatusCode::BAD_GATEWAY));
+
+        let snap = pool.snapshots().into_iter().next().unwrap();
+        assert_eq!(snap.status, AccountStatus::Active);
+
+        server.abort();
+    }
+
+    #[test]
+    fn remove_account_clears_session_cookie_in_disk_tombstone() {
+        let dir = TempDir::new().unwrap();
+        let config = GatewayConfig {
+            data_dir: dir.path().to_path_buf(),
+            ..Default::default()
+        };
+        let pool = AccountPool::open(&config, StorageMode::Plain).unwrap();
+        let secret = "super-secret-cookie-value-12345";
+        pool.upsert_account(
+            "acct",
+            crate::today::auth::parse_session_cookie_input(&format!(
+                "better-auth.session_token={secret}"
+            ))
+            .unwrap(),
+            Some(JwtCredential {
+                token: "jwt-token-xyz".into(),
+                expires_at: Utc::now() + TimeDelta::hours(1),
+            }),
+        )
+        .unwrap();
+
+        pool.remove_account("acct").unwrap();
+        assert!(pool.snapshots().is_empty());
+
+        let raw = std::fs::read_to_string(dir.path().join("accounts.json")).unwrap();
+        assert!(
+            !raw.contains(secret),
+            "tombstone must not retain session_cookie token"
+        );
+        assert!(
+            !raw.contains("jwt-token-xyz"),
+            "tombstone must not retain jwt"
+        );
     }
 }

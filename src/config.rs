@@ -155,6 +155,15 @@ impl GatewayConfig {
     }
 
     pub fn validate(&self) -> Result<(), ConfigError> {
+        if !self.host.is_loopback()
+            && self
+                .api_key
+                .as_deref()
+                .map(str::trim)
+                .is_none_or(str::is_empty)
+        {
+            return Err(invalid("API_KEY"));
+        }
         for (name, value, schemes) in [
             ("AUTH_BASE_URL", &self.auth_base_url, ["http", "https"]),
             ("API_BASE_URL", &self.api_base_url, ["http", "https"]),

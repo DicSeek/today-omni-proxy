@@ -214,6 +214,15 @@
     .badge.warn { background: var(--warn-bg); color: var(--warn); }
     .badge.err { background: var(--err-bg); color: var(--err); }
     .badge.neutral { background: var(--surface); color: var(--text-muted); border: 1px solid var(--border); }
+    .status-reason {
+      font-size: 12.5px;
+      color: var(--err);
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 6px 10px;
+      word-break: break-word;
+    }
     .meta-grid {
       display: grid;
       grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
@@ -668,6 +677,13 @@
           top.appendChild(nameWrap);
           top.appendChild(actionWrap);
           card.appendChild(top);
+
+          if (acc.status_reason && String(acc.status_reason).trim()) {
+            const reasonEl = document.createElement('div');
+            reasonEl.className = 'status-reason';
+            reasonEl.textContent = String(acc.status_reason);
+            card.appendChild(reasonEl);
+          }
 
           const pct = Math.max(0, Math.min(100, (Number(acc.quota_progress) || 0) * 100));
           const progressWrap = document.createElement('div');

@@ -173,7 +173,13 @@ pub(super) fn with_recovery(mut response: Response, mode: RecoveryMode) -> Respo
 pub(super) fn sse(
     events: impl Stream<Item = Result<Event, Infallible>> + Send + 'static,
 ) -> Response {
-    let mut response = Sse::new(events).into_response();
+    let mut response = Sse::new(events)
+        .keep_alive(
+            axum::response::sse::KeepAlive::new()
+                .interval(Duration::from_secs(15))
+                .text("keepalive"),
+        )
+        .into_response();
     let headers = response.headers_mut();
     headers.insert(
         header::CONTENT_TYPE,

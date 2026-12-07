@@ -241,6 +241,9 @@ fn clean(value: &Value, depth: usize, named: bool) -> Value {
                         )
                 })
                 .map(|(key, value)| {
+                    if !named && matches!(key.as_str(), "const" | "enum" | "default" | "examples") {
+                        return (key.clone(), value.clone());
+                    }
                     let named = !named
                         && matches!(
                             key.as_str(),

@@ -16,7 +16,7 @@ use super::{
 const COOKIE: &str = "better-auth.session_token";
 const SECURE_COOKIE: &str = "__Secure-better-auth.session_token";
 
-#[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct SessionCookie {
     name: String,
     token: String,

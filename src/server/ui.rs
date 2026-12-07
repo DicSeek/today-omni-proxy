@@ -186,7 +186,7 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
-fn is_allowed_host(raw_host: &str, bound_host: IpAddr) -> bool {
+pub(super) fn is_allowed_host(raw_host: &str, bound_host: IpAddr) -> bool {
     let Some(host) = extract_host_name(raw_host) else {
         return false;
     };

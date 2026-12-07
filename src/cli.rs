@@ -389,6 +389,7 @@ async fn serve_gateway(
     if let Some(dir) = data_dir {
         config.data_dir = dir;
     }
+    config.validate()?;
     let sessions = SessionManager::open(config.clone(), StorageMode::Auto)?;
     let state = GatewayState::new(config.clone(), sessions);
     let listener = bind_listener(&config).await?;
