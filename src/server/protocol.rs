@@ -126,6 +126,12 @@ impl From<TodayHttpError> for ApiError {
                 "outputs for all pending Today tool calls are required" => {
                     Self::invalid("Outputs for all pending Today tool calls are required")
                 }
+                "unknown previous_response_id" => Self::new(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_request_error",
+                    "previous_response_not_found",
+                    "Unknown previous_response_id",
+                ),
                 "Today session is busy or waiting for tool outputs" => Self::new(
                     StatusCode::CONFLICT,
                     "invalid_request_error",
@@ -146,16 +152,13 @@ impl From<TodayHttpError> for ApiError {
 }
 
 pub(super) fn session_key(prompt_cache_key: Option<String>, headers: &HeaderMap) -> Option<String> {
-    prompt_cache_key
-        .filter(|key| !key.trim().is_empty())
-        .or_else(|| {
-            ["session_id", "x-codex-session-id"]
-                .iter()
-                .find_map(|name| {
-                    let key = headers.get(*name)?.to_str().ok()?.trim();
-                    (!key.is_empty()).then(|| key.to_owned())
-                })
+    ["session_id", "x-codex-session-id"]
+        .iter()
+        .find_map(|name| {
+            let key = headers.get(*name)?.to_str().ok()?.trim();
+            (!key.is_empty()).then(|| key.to_owned())
         })
+        .or_else(|| prompt_cache_key.filter(|key| !key.trim().is_empty()))
 }
 
 pub(super) fn with_recovery(mut response: Response, mode: RecoveryMode) -> Response {
@@ -317,16 +320,40 @@ pub(super) async fn dispatch(
         .iter()
         .rposition(|item| !matches!(item, InputItem::Output(_)))
         .map_or(0, |index| index + 1);
+    let mut rebuild_from_transcript = false;
+    if pending.is_empty() && latest_start < items.len() {
+        let trailing_outputs: Vec<ToolOutputItem> = items[latest_start..]
+            .iter()
+            .filter_map(|item| match item {
+                InputItem::Output(output) => Some(output.clone()),
+                _ => None,
+            })
+            .collect();
+        if let Some(replayed) = sessions
+            .lookup_idempotent_tool_outputs(&trailing_outputs, request.session_key.as_deref())
+        {
+            return Ok(replayed);
+        }
+        if latest_start > 0 {
+            rebuild_from_transcript = true;
+        }
+    }
     let is_current = |index, output: &ToolOutputItem| {
-        if pending.is_empty() {
+        if rebuild_from_transcript {
+            false
+        } else if pending.is_empty() {
             index >= latest_start
         } else {
             pending.contains(output.call_id.as_str())
         }
     };
-    let first_current = items.iter().enumerate().position(
-        |(index, item)| matches!(item, InputItem::Output(output) if is_current(index, output)),
-    );
+    let first_current = if rebuild_from_transcript {
+        None
+    } else {
+        items.iter().enumerate().position(
+            |(index, item)| matches!(item, InputItem::Output(output) if is_current(index, output)),
+        )
+    };
     let mut call_names = HashMap::new();
     for (index, item) in items.iter().enumerate() {
         match item {

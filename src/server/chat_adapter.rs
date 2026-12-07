@@ -29,7 +29,7 @@ use super::{
 pub(super) struct Request {
     model: String,
     messages: Vec<Value>,
-    tools: Vec<Value>,
+    tools: Option<Vec<Value>>,
     tool_choice: Value,
     stream: bool,
     prompt_cache_key: Option<String>,
@@ -41,7 +41,9 @@ pub(super) async fn handle(
     body: Result<Json<Request>, JsonRejection>,
 ) -> Result<Response, ApiError> {
     let Json(body) = body?;
-    let tools = normalize_tools(&body.tools, true)?;
+    let tools_specified = body.tools.is_some();
+    let tools = normalize_tools(body.tools.as_deref().unwrap_or(&[]), true)?;
+    let tool_choice_specified = !body.tool_choice.is_null();
     let tool_choice = tool_choice(&body.tool_choice, &tools, true)?;
     if body.messages.is_empty() {
         return Err(ApiError::invalid("Chat messages are required"));
@@ -85,12 +87,16 @@ pub(super) async fn handle(
             _ => return Err(ApiError::invalid("Unsupported Chat message role")),
         }
     }
+    let instructions_specified = !instructions.is_empty();
     let request = NormalizedTurnRequest {
         model: body.model,
         instructions: instructions.join("\n\n"),
         tools,
         tool_choice,
         session_key: session_key(body.prompt_cache_key, &headers),
+        tools_specified,
+        tool_choice_specified,
+        instructions_specified,
         ..Default::default()
     };
     let mut turn = dispatch(&state.sessions, request, items).await?;

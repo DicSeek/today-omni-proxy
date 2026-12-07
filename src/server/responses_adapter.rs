@@ -10,7 +10,7 @@ use chrono::Utc;
 use futures_util::stream;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use uuid::Uuid;
+use sha2::{Digest, Sha256};
 
 use crate::{
     bridge::{
@@ -34,7 +34,7 @@ pub(super) struct Request {
     model: String,
     instructions: Option<String>,
     input: Value,
-    tools: Vec<Value>,
+    tools: Option<Vec<Value>>,
     tool_choice: Value,
     stream: bool,
     previous_response_id: Option<String>,
@@ -47,12 +47,15 @@ pub(super) async fn handle(
     body: Result<Json<Request>, JsonRejection>,
 ) -> Result<Response, ApiError> {
     let Json(body) = body?;
-    let tools = normalize_tools(&body.tools, false)?;
+    let tools_specified = body.tools.is_some();
+    let tools = normalize_tools(body.tools.as_deref().unwrap_or(&[]), false)?;
+    let tool_choice_specified = !body.tool_choice.is_null();
     let tool_choice = tool_choice(&body.tool_choice, &tools, false)?;
     let items = input_items(body.input)?;
     if items.is_empty() && body.previous_response_id.is_none() {
         return Err(ApiError::invalid("Responses input is required"));
     }
+    let instructions_specified = body.instructions.is_some();
     let request = NormalizedTurnRequest {
         model: body.model,
         instructions: body.instructions.unwrap_or_default(),
@@ -60,6 +63,9 @@ pub(super) async fn handle(
         tool_choice,
         previous_response_id: body.previous_response_id,
         session_key: session_key(body.prompt_cache_key, &headers),
+        tools_specified,
+        tool_choice_specified,
+        instructions_specified,
         ..Default::default()
     };
     let mut turn = dispatch(&state.sessions, request, items).await?;
@@ -294,7 +300,7 @@ impl Projection {
                 "msg"
             };
             let item = TextItem {
-                id: format!("{prefix}_{}", Uuid::new_v4().simple()),
+                id: deterministic_item_id(prefix, &self.id, index, ""),
                 kind,
                 text: String::new(),
             };
@@ -374,8 +380,8 @@ impl Projection {
                 call.arguments.to_string(),
             )
         };
-        let id = format!("{prefix}_{}", Uuid::new_v4().simple());
         let index = self.output.len();
+        let id = deterministic_item_id(prefix, &self.id, index, &call.call_id);
         let mut item = json!({"id": id, "type": kind, "name": call.name, "call_id": call.call_id, "status": "in_progress", (field): ""});
         self.emit(
             "response.output_item.added",
@@ -419,4 +425,15 @@ impl Projection {
         self.emit("response.completed", json!({"response": response}));
         self.finished = true;
     }
+}
+
+fn deterministic_item_id(prefix: &str, response_id: &str, index: usize, extra: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(response_id.as_bytes());
+    hasher.update(b":");
+    hasher.update(index.to_le_bytes());
+    hasher.update(b":");
+    hasher.update(extra.as_bytes());
+    let digest = hasher.finalize();
+    format!("{prefix}_{}", hex::encode(&digest[..16]))
 }

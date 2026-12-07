@@ -138,16 +138,14 @@ async fn five_streamed_tool_rounds_preserve_sse_order_and_verbatim_custom_input(
     ];
     let mut final_id = Value::Null;
     for round in 0..=5 {
-        let response = gateway
-            .post(
-                PATH,
-                json!({
-                    "model": "glm-5.3", "input": history, "tools": tools(), "stream": true,
-                    "instructions": "Use the workspace tools.", "prompt_cache_key": "workspace-key",
-                    "previous_response_id": "resp_unrelated"
-                }),
-            )
-            .await;
+        let mut payload = json!({
+            "model": "glm-5.3", "input": history, "tools": tools(), "stream": true,
+            "instructions": "Use the workspace tools.", "prompt_cache_key": "workspace-key"
+        });
+        if round > 0 {
+            payload["previous_response_id"] = json!("resp_unrelated");
+        }
+        let response = gateway.post(PATH, payload).await;
         assert_eq!(
             response.headers()[header::CONTENT_TYPE],
             "text/event-stream; charset=utf-8"
@@ -552,19 +550,25 @@ async fn response_id_takes_priority_over_cache_key_and_session_headers() {
         .json()
         .await
         .unwrap();
-    for body in [
-        json!({"input": "Continue B", "previous_response_id": second["id"], "prompt_cache_key": "cache-a"}),
-        json!({"input": "Continue A", "prompt_cache_key": "cache-a"}),
-        json!({"input": "Continue B via header"}),
+    for (header_session, body) in [
+        (
+            Some("session-b"),
+            json!({"input": "Continue B", "previous_response_id": second["id"], "prompt_cache_key": "cache-a"}),
+        ),
+        (
+            None,
+            json!({"input": "Continue A", "prompt_cache_key": "cache-a"}),
+        ),
+        (
+            Some("session-b"),
+            json!({"input": "Continue B via header", "prompt_cache_key": "cache-a"}),
+        ),
     ] {
-        let response = gateway
-            .client
-            .post(gateway.url(PATH))
-            .header("session_id", "session-b")
-            .json(&body)
-            .send()
-            .await
-            .unwrap();
+        let mut req = gateway.client.post(gateway.url(PATH));
+        if let Some(session) = header_session {
+            req = req.header("session_id", session);
+        }
+        let response = req.json(&body).send().await.unwrap();
         assert_eq!(response.status(), StatusCode::OK);
         let response: Value = response.json().await.unwrap();
         assert_eq!(response["status"], "completed");

@@ -13,6 +13,9 @@ pub struct NormalizedTurnRequest {
     pub previous_response_id: Option<String>,
     pub session_key: Option<String>,
     pub preferred_account_id: Option<String>,
+    pub tools_specified: bool,
+    pub tool_choice_specified: bool,
+    pub instructions_specified: bool,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -30,7 +33,7 @@ impl NormalizedMessage {
     }
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NormalizedTool {
     pub name: String,
     pub kind: ToolKind,

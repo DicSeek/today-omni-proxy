@@ -1,12 +1,14 @@
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     future::pending,
+    hash::Hash,
     sync::{Arc, Mutex, Weak},
     time::Duration,
 };
 
 use reqwest::StatusCode;
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use tokio::{
     sync::{Mutex as AsyncMutex, mpsc, oneshot, watch},
     task::JoinSet,
@@ -16,8 +18,8 @@ use uuid::Uuid;
 
 use crate::{
     bridge::{
-        ActorTurnEvent, NormalizedMessage, NormalizedTurnRequest, RecoveryMeta, RecoveryMode,
-        TokenUsage, ToolCallItem, ToolChoiceSpec, ToolOutputItem,
+        ActorTurnEvent, NormalizedMessage, NormalizedTool, NormalizedTurnRequest, RecoveryMeta,
+        RecoveryMode, TokenUsage, ToolCallItem, ToolChoiceSpec, ToolOutputItem,
         fallback_parser::{has_interruption_marker, parse_fallback_calls},
         prompt_builder::{
             ANTI_HIJACK_PREFIX, PromptPayload, build_prompt, split_prompt, truncate_tool_result,
@@ -38,9 +40,11 @@ use super::{
 };
 
 const MAX_BACKFILL_RECONNECTS: u8 = 3;
-const BACKFILL_POLL: Duration = Duration::from_millis(500);
+const BACKFILL_DELAYS_MS: [u64; 5] = [500, 1_000, 2_000, 4_000, 8_000];
 const HISTORY_BYTES: usize = 512 * 1024;
 const REBUILD_INSTRUCTION_BYTES: usize = 128 * 1024;
+const IDEMPOTENCY_CACHE_CAPACITY: usize = 256;
+const KNOWN_RESPONSES_CAPACITY: usize = 1024;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ActorState {
@@ -90,14 +94,135 @@ struct IdleLease {
     idle_since: Instant,
 }
 
-#[derive(Default)]
+struct LruCache<K, V> {
+    capacity: usize,
+    order: VecDeque<K>,
+    map: HashMap<K, V>,
+}
+
+impl<K: Clone + Eq + Hash, V> LruCache<K, V> {
+    fn new(capacity: usize) -> Self {
+        Self {
+            capacity,
+            order: VecDeque::with_capacity(capacity),
+            map: HashMap::with_capacity(capacity),
+        }
+    }
+
+    fn get(&mut self, key: &K) -> Option<&V> {
+        if self.map.contains_key(key) {
+            self.order.retain(|item| item != key);
+            self.order.push_back(key.clone());
+            self.map.get(key)
+        } else {
+            None
+        }
+    }
+
+    fn contains(&self, key: &K) -> bool {
+        self.map.contains_key(key)
+    }
+
+    fn insert(&mut self, key: K, value: V) {
+        if self.map.contains_key(&key) {
+            self.order.retain(|item| item != &key);
+        } else if self.order.len() >= self.capacity
+            && let Some(oldest) = self.order.pop_front()
+        {
+            self.map.remove(&oldest);
+        }
+        self.order.push_back(key.clone());
+        self.map.insert(key, value);
+    }
+}
+
+#[derive(Clone, Eq, Hash, PartialEq)]
+struct ToolIdempotencyKey {
+    session_key: Option<String>,
+    outputs: Vec<(String, [u8; 32], bool)>,
+}
+
+#[derive(Clone)]
+struct CachedTurnOutcome {
+    response_id: String,
+    model: String,
+    recovery: RecoveryMeta,
+    events: Vec<ActorTurnEvent>,
+}
+
+fn tool_idempotency_key(
+    outputs: &[ToolOutputItem],
+    session_key: Option<&str>,
+) -> ToolIdempotencyKey {
+    let mut items: Vec<(String, [u8; 32], bool)> = outputs
+        .iter()
+        .map(|output| {
+            let encoded = serde_json::to_vec(&output.output).unwrap_or_default();
+            let digest: [u8; 32] = Sha256::digest(&encoded).into();
+            (output.call_id.clone(), digest, output.is_error)
+        })
+        .collect();
+    items.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    ToolIdempotencyKey {
+        session_key: session_key.map(str::to_owned),
+        outputs: items,
+    }
+}
+
+fn message_fingerprint(message: &NormalizedMessage) -> ([u8; 32], usize) {
+    let mut hasher = Sha256::new();
+    hasher.update(message.role.len().to_le_bytes());
+    hasher.update(message.role.as_bytes());
+    hasher.update(message.content.len().to_le_bytes());
+    hasher.update(message.content.as_bytes());
+    (hasher.finalize().into(), message.content.len())
+}
+
+#[derive(Clone)]
+struct HistoryEntry {
+    message: NormalizedMessage,
+    fingerprint: [u8; 32],
+    original_len: usize,
+}
+
+impl HistoryEntry {
+    fn from_message(mut message: NormalizedMessage) -> Self {
+        let (fingerprint, original_len) = message_fingerprint(&message);
+        if message.content.len() > HISTORY_BYTES / 2 {
+            message.content = truncate_tool_result(&message.content, HISTORY_BYTES / 2);
+        }
+        Self {
+            message,
+            fingerprint,
+            original_len,
+        }
+    }
+}
+
 struct Routes {
     actors: HashMap<String, ActorHandle>,
     calls: HashMap<String, ActorHandle>,
     responses: HashMap<String, ActorHandle>,
     sessions: HashMap<String, ActorHandle>,
     idle_leases: HashMap<String, IdleLease>,
+    completed_tool_turns: LruCache<ToolIdempotencyKey, CachedTurnOutcome>,
+    known_responses: LruCache<String, ()>,
     tasks: JoinSet<()>,
+}
+
+impl Default for Routes {
+    fn default() -> Self {
+        Self {
+            actors: HashMap::new(),
+            calls: HashMap::new(),
+            responses: HashMap::new(),
+            sessions: HashMap::new(),
+            idle_leases: HashMap::new(),
+            completed_tool_turns: LruCache::new(IDEMPOTENCY_CACHE_CAPACITY),
+            known_responses: LruCache::new(KNOWN_RESPONSES_CAPACITY),
+            tasks: JoinSet::new(),
+        }
+    }
 }
 
 struct ManagerInner {
@@ -163,6 +288,26 @@ impl SessionManager {
             .collect()
     }
 
+    pub(crate) fn lookup_idempotent_tool_outputs(
+        &self,
+        outputs: &[ToolOutputItem],
+        session_key: Option<&str>,
+    ) -> Option<TurnSubscription> {
+        if outputs.is_empty() {
+            return None;
+        }
+        let key = tool_idempotency_key(outputs, session_key);
+        let outcome = self
+            .0
+            .routes
+            .lock()
+            .unwrap()
+            .completed_tool_turns
+            .get(&key)
+            .cloned()?;
+        Some(replay_outcome(outcome))
+    }
+
     pub async fn shutdown(&self) {
         let _shutdown = self.0.shutdown.lock().await;
         let mut tasks = {
@@ -193,25 +338,53 @@ impl SessionManager {
                         .get(&output.call_id)
                         .ok_or_else(|| actor_error("tool output has no suspended Today call"))
                 });
-                let found = actors.next().expect("at least one tool output")?;
-                for candidate in actors {
-                    if candidate?.id != found.id {
-                        return Err(actor_error(
-                            "tool outputs belong to different Today sessions",
-                        ));
+                match actors.next().expect("at least one tool output") {
+                    Ok(found) => {
+                        for candidate in actors {
+                            if candidate?.id != found.id {
+                                return Err(actor_error(
+                                    "tool outputs belong to different Today sessions",
+                                ));
+                            }
+                        }
+                        found.clone()
+                    }
+                    Err(err) => {
+                        let key = tool_idempotency_key(
+                            &request.tool_outputs,
+                            request.session_key.as_deref(),
+                        );
+                        if let Some(outcome) = routes.completed_tool_turns.get(&key).cloned() {
+                            return Ok(replay_outcome(outcome));
+                        }
+                        return Err(err);
                     }
                 }
-                found.clone()
-            } else if let Some(actor) = request
-                .previous_response_id
-                .as_ref()
-                .and_then(|id| routes.responses.get(id))
-                .or_else(|| {
-                    request
+            } else if let Some(prev_id) = request.previous_response_id.as_ref() {
+                if let Some(actor) = routes
+                    .responses
+                    .get(prev_id)
+                    .filter(|actor| !actor.sender.is_closed())
+                {
+                    actor.clone()
+                } else if routes.known_responses.contains(prev_id) {
+                    if let Some(actor) = request
                         .session_key
                         .as_ref()
                         .and_then(|key| routes.sessions.get(key))
-                })
+                        .filter(|actor| !actor.sender.is_closed())
+                    {
+                        actor.clone()
+                    } else {
+                        self.spawn_actor(&mut routes, request.session_key.as_deref())
+                    }
+                } else {
+                    return Err(actor_error("unknown previous_response_id"));
+                }
+            } else if let Some(actor) = request
+                .session_key
+                .as_ref()
+                .and_then(|key| routes.sessions.get(key))
                 .filter(|actor| !actor.sender.is_closed())
             {
                 actor.clone()
@@ -253,6 +426,8 @@ impl SessionManager {
 }
 
 struct ActiveTurn {
+    response_id: String,
+    model_name: String,
     events: mpsc::UnboundedSender<ActorTurnEvent>,
     recovery: watch::Sender<RecoveryMeta>,
     deadline: Instant,
@@ -260,6 +435,10 @@ struct ActiveTurn {
     required_retry: bool,
     pump_count: u8,
     backfill_reconnects: u8,
+    backfill_polls: u8,
+    ws_live_progress: bool,
+    idempotency_key: Option<ToolIdempotencyKey>,
+    recorded_events: Vec<ActorTurnEvent>,
 }
 
 struct PendingCall {
@@ -295,9 +474,10 @@ pub struct TodaySessionActor {
     binding: Option<DeviceLease>,
     mapper: Option<ToolMapper>,
     model: String,
+    tools: Vec<NormalizedTool>,
     tool_choice: ToolChoiceSpec,
     instructions: String,
-    history: Vec<NormalizedMessage>,
+    history: Vec<HistoryEntry>,
     batch_history: Vec<NormalizedMessage>,
     conversation_id: Option<String>,
     cursor: RunCursor,
@@ -329,6 +509,7 @@ impl TodaySessionActor {
             binding: None,
             mapper: None,
             model: String::new(),
+            tools: Vec::new(),
             tool_choice: ToolChoiceSpec::Auto,
             instructions: String::new(),
             history: Vec::new(),
@@ -437,7 +618,7 @@ impl TodaySessionActor {
     async fn handle_turn_command(
         &mut self,
         request: NormalizedTurnRequest,
-        reply: oneshot::Sender<Result<TurnSubscription, TodayHttpError>>,
+        mut reply: oneshot::Sender<Result<TurnSubscription, TodayHttpError>>,
     ) {
         if reply.is_closed() {
             return;
@@ -476,13 +657,50 @@ impl TodaySessionActor {
                 }
             }
         } else {
-            None
+            let tools_provided = request.tools_specified || !request.tools.is_empty();
+            let choice_provided =
+                request.tool_choice_specified || request.tool_choice != ToolChoiceSpec::Auto;
+            if tools_provided || choice_provided {
+                let tools_ref = if tools_provided {
+                    &request.tools
+                } else {
+                    &self.tools
+                };
+                let choice_ref = if choice_provided {
+                    &request.tool_choice
+                } else {
+                    &self.tool_choice
+                };
+                match ToolMapper::new(tools_ref, choice_ref, self.config.allow_cloud_web_search) {
+                    Ok(mapper) => Some(mapper),
+                    Err(error) => {
+                        let _ = reply.send(Err(TodayHttpError::new(
+                            HttpErrorKind::Configuration,
+                            &error.to_string(),
+                        )));
+                        return;
+                    }
+                }
+            } else {
+                None
+            }
         };
         self.clear_idle_lease();
         let response_id = format!("resp_{}", Uuid::new_v4().simple());
         let (events, receiver) = mpsc::unbounded_channel();
         let (recovery, recovery_updates) = watch::channel(RecoveryMeta::default());
+        let session_key = request.session_key.clone();
+        let requested_model = request.model.trim().to_owned();
+        let model_name = if requested_model.is_empty() {
+            self.model.clone()
+        } else {
+            requested_model
+        };
+        let idempotency_key = (!request.tool_outputs.is_empty())
+            .then(|| tool_idempotency_key(&request.tool_outputs, session_key.as_deref()));
         self.turn = Some(ActiveTurn {
+            response_id: response_id.clone(),
+            model_name: model_name.clone(),
             events,
             recovery,
             deadline: after(self.config.turn_timeout_ms),
@@ -490,30 +708,38 @@ impl TodaySessionActor {
             required_retry: false,
             pump_count: 0,
             backfill_reconnects: 0,
+            backfill_polls: 0,
+            ws_live_progress: false,
+            idempotency_key,
+            recorded_events: Vec::new(),
         });
-        let session_key = request.session_key.clone();
-        let requested_model = request.model.trim().to_owned();
         let limit = Duration::from_millis(self.config.turn_timeout_ms);
-        let result = timeout(limit, async {
-            if let Some(mapper) = mapper {
-                self.begin(request, mapper).await
-            } else {
-                self.resume(request).await
-            }
-        })
-        .await
-        .unwrap_or_else(|_| Err(actor_error("Today turn setup timed out")));
+        let result = tokio::select! {
+            biased;
+            _ = reply.closed() => Err(actor_error("Today consumer disconnected")),
+            res = timeout(limit, async {
+                if request.tool_outputs.is_empty() {
+                    self.begin(request, mapper.expect("begin has mapper")).await
+                } else {
+                    self.resume(request, mapper).await
+                }
+            }) => res.unwrap_or_else(|_| Err(actor_error("Today turn setup timed out"))),
+        };
         match result {
             Ok(()) => {
+                let model = if model_name.is_empty() {
+                    self.model.clone()
+                } else {
+                    model_name
+                };
+                if let Some(turn) = &mut self.turn {
+                    turn.model_name = model.clone();
+                }
                 self.register_response(&response_id, session_key);
                 if reply
                     .send(Ok(TurnSubscription {
                         response_id,
-                        model: if requested_model.is_empty() {
-                            self.model.clone()
-                        } else {
-                            requested_model
-                        },
+                        model,
                         events: receiver,
                         recovery: recovery_updates,
                     }))
@@ -563,6 +789,7 @@ impl TodaySessionActor {
     ) -> Result<(), TodayHttpError> {
         self.state = ActorState::Connecting;
         self.model = self.accounts.resolve_model_id(&request.model);
+        self.tools = request.tools;
         self.tool_choice = request.tool_choice;
         let instructions_changed =
             self.instructions != request.instructions && !request.instructions.is_empty();
@@ -586,7 +813,8 @@ impl TodaySessionActor {
             String::new()
         };
         if was_evicted {
-            let mut full_history = self.history.clone();
+            let mut full_history: Vec<NormalizedMessage> =
+                self.history.iter().map(|e| e.message.clone()).collect();
             full_history.extend(fresh.iter().cloned());
             self.post_new_task(
                 &instructions,
@@ -608,14 +836,43 @@ impl TodaySessionActor {
         Ok(())
     }
 
-    async fn resume(&mut self, request: NormalizedTurnRequest) -> Result<(), TodayHttpError> {
-        let mut native = self.state == ActorState::SuspendedWaitingTools
+    async fn resume(
+        &mut self,
+        request: NormalizedTurnRequest,
+        new_mapper: Option<ToolMapper>,
+    ) -> Result<(), TodayHttpError> {
+        let model_changed = !request.model.trim().is_empty()
+            && self.accounts.resolve_model_id(&request.model) != self.model;
+        let instructions_changed = (request.instructions_specified
+            || !request.instructions.is_empty())
+            && request.instructions != self.instructions;
+        let tools_changed =
+            (request.tools_specified || !request.tools.is_empty()) && request.tools != self.tools;
+        let tool_choice_changed = (request.tool_choice_specified
+            || request.tool_choice != ToolChoiceSpec::Auto)
+            && request.tool_choice != self.tool_choice;
+        let policy_changed =
+            model_changed || instructions_changed || tools_changed || tool_choice_changed;
+
+        let mut native = !policy_changed
+            && self.state == ActorState::SuspendedWaitingTools
             && self.ws.as_ref().is_some_and(|ws| !ws.is_closed());
-        if !request.instructions.is_empty() {
+        if instructions_changed {
             self.instructions = request.instructions;
         }
-        if !request.model.is_empty() {
+        if model_changed {
             self.model = self.accounts.resolve_model_id(&request.model);
+        }
+        if tools_changed {
+            self.tools = request.tools;
+        }
+        if tool_choice_changed {
+            self.tool_choice = request.tool_choice;
+        }
+        if let Some(mapper) = new_mapper
+            && (tools_changed || tool_choice_changed)
+        {
+            self.mapper = Some(mapper);
         }
         let mut outputs: HashMap<_, _> = request
             .tool_outputs
@@ -695,6 +952,9 @@ impl TodaySessionActor {
             }
             Ok(())
         } else {
+            if let Some(ws) = self.ws.take() {
+                ws.shutdown().await;
+            }
             self.queued_calls.clear();
             self.rebuild().await
         }
@@ -818,25 +1078,29 @@ impl TodaySessionActor {
     }
 
     async fn try_preempt_idle(&self, account_id: &str) -> bool {
-        let candidate = self.manager.upgrade().and_then(|manager| {
-            let mut routes = manager.routes.lock().unwrap();
-            let victim_id = routes
-                .idle_leases
-                .iter()
-                .filter(|(_, info)| info.account_id == account_id)
-                .min_by_key(|(_, info)| info.idle_since)
-                .map(|(id, _)| id.clone())?;
-            routes.idle_leases.remove(&victim_id);
-            routes.actors.get(&victim_id).cloned()
-        });
-        let Some(actor) = candidate else {
-            return false;
-        };
-        let (reply, rx) = oneshot::channel();
-        if actor.sender.send(Command::Preempt { reply }).await.is_err() {
-            return false;
+        loop {
+            let candidate = self.manager.upgrade().and_then(|manager| {
+                let mut routes = manager.routes.lock().unwrap();
+                let victim_id = routes
+                    .idle_leases
+                    .iter()
+                    .filter(|(_, info)| info.account_id == account_id)
+                    .min_by_key(|(_, info)| info.idle_since)
+                    .map(|(id, _)| id.clone())?;
+                routes.idle_leases.remove(&victim_id);
+                routes.actors.get(&victim_id).cloned()
+            });
+            let Some(actor) = candidate else {
+                return false;
+            };
+            let (reply, rx) = oneshot::channel();
+            if actor.sender.send(Command::Preempt { reply }).await.is_err() {
+                continue;
+            }
+            if rx.await.unwrap_or(false) {
+                return true;
+            }
         }
-        rx.await.unwrap_or(false)
     }
 
     async fn post_new_task(
@@ -989,7 +1253,8 @@ impl TodaySessionActor {
             self.ensure_connected(preferred.as_deref()).await?;
         }
         let instructions = truncate_tool_result(&self.instructions, REBUILD_INSTRUCTION_BYTES);
-        let mut history = self.history.clone();
+        let mut history: Vec<NormalizedMessage> =
+            self.history.iter().map(|e| e.message.clone()).collect();
         history.extend(self.batch_history.iter().cloned());
         history.push(NormalizedMessage::new(
             "system", "Continue the previous task using the tool results in this context. Avoid repeating completed actions.",
@@ -1003,9 +1268,16 @@ impl TodaySessionActor {
                 let is_done = update.is_done;
                 let usage = update.usage;
                 let matches = self.matches_scope(&update.scope);
-                if !self.apply_message(update) {
+                let (ok, progressed) = self.apply_message(update);
+                if !ok {
                     self.abort_disconnected_consumer().await;
                     return Ok(());
+                }
+                if matches
+                    && progressed
+                    && let Some(turn) = &mut self.turn
+                {
+                    turn.ws_live_progress = true;
                 }
                 if is_done
                     && matches
@@ -1147,11 +1419,11 @@ impl TodaySessionActor {
         let batch = std::mem::take(&mut self.queued_calls);
         let calls: Vec<_> = batch.iter().map(|pending| pending.call.clone()).collect();
         self.awaiting_calls = batch;
-        if let Some(turn) = self.turn.take() {
+        if let Some(mut turn) = self.turn.take() {
             let previous_batch = std::mem::take(&mut self.batch_history);
             self.extend_history(previous_batch);
             if !turn.text.is_empty() {
-                self.extend_history(vec![NormalizedMessage::new("assistant", turn.text)]);
+                self.extend_history(vec![NormalizedMessage::new("assistant", turn.text.clone())]);
             }
             self.batch_history = calls
                 .iter()
@@ -1175,7 +1447,20 @@ impl TodaySessionActor {
             }
             self.batch_needs_rebuild = false;
             self.idle_deadline = after(self.config.session_idle_ttl_ms);
-            if turn.events.send(ActorTurnEvent::ToolCalls(calls)).is_err() {
+            let event = ActorTurnEvent::ToolCalls(calls);
+            if let Some(key) = turn.idempotency_key.take() {
+                turn.recorded_events.push(event.clone());
+                self.record_completed_tool_turn(
+                    key,
+                    CachedTurnOutcome {
+                        response_id: turn.response_id.clone(),
+                        model: turn.model_name.clone(),
+                        recovery: turn.recovery.borrow().clone(),
+                        events: turn.recorded_events,
+                    },
+                );
+            }
+            if turn.events.send(event).is_err() {
                 self.abort_disconnected_consumer().await;
             }
         }
@@ -1254,7 +1539,12 @@ impl TodaySessionActor {
                 Ok(Ok((ws, history))) => {
                     self.ws = Some(ws);
                     self.set_recovery(RecoveryMode::L1Backfill);
-                    self.backfill_deadline = Some(Instant::now() + BACKFILL_POLL);
+                    if let Some(turn) = &mut self.turn {
+                        turn.ws_live_progress = false;
+                        turn.backfill_polls = 1;
+                    }
+                    self.backfill_deadline =
+                        Some(Instant::now() + Duration::from_millis(BACKFILL_DELAYS_MS[0]));
                     self.receive_backfill(history).await?;
                     return Ok(());
                 }
@@ -1282,14 +1572,19 @@ impl TodaySessionActor {
         })
         .await
         .map_err(|_| actor_error("Today history backfill timed out"))?;
-        self.receive_backfill(history).await?;
+        let added = self.receive_backfill(history).await?;
         if self.state == ActorState::Streaming
-            && self
-                .turn
-                .as_ref()
-                .is_some_and(|turn| turn.recovery.borrow().mode != RecoveryMode::None)
+            && let Some(turn) = &mut self.turn
+            && turn.recovery.borrow().mode != RecoveryMode::None
         {
-            self.backfill_deadline = Some(Instant::now() + BACKFILL_POLL);
+            if turn.ws_live_progress && !added {
+                return Ok(());
+            }
+            if let Some(&delay_ms) = BACKFILL_DELAYS_MS.get(turn.backfill_polls as usize) {
+                turn.backfill_polls += 1;
+                turn.ws_live_progress = false;
+                self.backfill_deadline = Some(Instant::now() + Duration::from_millis(delay_ms));
+            }
         }
         Ok(())
     }
@@ -1297,7 +1592,7 @@ impl TodaySessionActor {
     async fn receive_backfill(
         &mut self,
         result: Result<Vec<Value>, TodayHttpError>,
-    ) -> Result<(), TodayHttpError> {
+    ) -> Result<bool, TodayHttpError> {
         match result {
             Ok(history) => self.apply_backfill(&history).await,
             Err(error)
@@ -1306,15 +1601,16 @@ impl TodaySessionActor {
                         status == StatusCode::NOT_FOUND || status.is_server_error()
                     }) =>
             {
-                Ok(())
+                Ok(false)
             }
             Err(error) => Err(error),
         }
     }
 
-    async fn apply_backfill(&mut self, history: &[Value]) -> Result<(), TodayHttpError> {
+    async fn apply_backfill(&mut self, history: &[Value]) -> Result<bool, TodayHttpError> {
         let mut within_run = false;
         let mut terminal = None;
+        let mut added = false;
         for entry in history {
             let mut update = MessageUpdate::from_value(entry);
             let message = entry.get("message").unwrap_or(entry);
@@ -1347,10 +1643,12 @@ impl TodaySessionActor {
             if matches_run {
                 update.scope.client_message_id = None;
             }
-            if !self.apply_message(update) {
+            let (ok, progressed) = self.apply_message(update);
+            if !ok {
                 self.abort_disconnected_consumer().await;
-                return Ok(());
+                return Ok(false);
             }
+            added |= progressed;
             let status = entry["runStatus"]
                 .as_str()
                 .or_else(|| entry["run"]["status"].as_str())
@@ -1374,21 +1672,21 @@ impl TodaySessionActor {
         if let Some(terminal) = terminal {
             self.upstream_terminal(terminal).await?;
         }
-        Ok(())
+        Ok(added)
     }
 
-    fn apply_message(&mut self, update: MessageUpdate) -> bool {
+    fn apply_message(&mut self, update: MessageUpdate) -> (bool, bool) {
         if !self.is_running() || !self.matches_scope(&update.scope) {
-            return true;
+            return (true, false);
         }
         self.observe_scope(&update.scope);
         if !update.has_content() {
-            return true;
+            return (true, false);
         }
         if let Some(id) = update.event_id
             && !self.cursor.seen_events.insert(id)
         {
-            return true;
+            return (true, false);
         }
         let message_id = if let Some(id) = update.message_id {
             self.cursor.last_message_id = Some(id.clone());
@@ -1408,23 +1706,29 @@ impl TodaySessionActor {
             update.reasoning_delta,
         );
         let text = append_update(&mut cursor.text, update.text, update.text_delta);
+        let progressed = reasoning.is_some() || text.is_some();
         if let Some(turn) = &mut self.turn {
-            if let Some(reasoning) = reasoning
-                && turn
-                    .events
-                    .send(ActorTurnEvent::ReasoningDelta(reasoning))
-                    .is_err()
-            {
-                return false;
+            if let Some(reasoning) = reasoning {
+                let event = ActorTurnEvent::ReasoningDelta(reasoning);
+                if turn.idempotency_key.is_some() {
+                    turn.recorded_events.push(event.clone());
+                }
+                if turn.events.send(event).is_err() {
+                    return (false, progressed);
+                }
             }
             if let Some(text) = text {
                 turn.text.push_str(&text);
-                if turn.events.send(ActorTurnEvent::TextDelta(text)).is_err() {
-                    return false;
+                let event = ActorTurnEvent::TextDelta(text);
+                if turn.idempotency_key.is_some() {
+                    turn.recorded_events.push(event.clone());
+                }
+                if turn.events.send(event).is_err() {
+                    return (false, progressed);
                 }
             }
         }
-        true
+        (true, progressed)
     }
 
     async fn finish(&mut self, usage: TokenUsage) -> Result<(), TodayHttpError> {
@@ -1489,22 +1793,31 @@ impl TodaySessionActor {
                 "Today completed without calling the required tool",
             ));
         }
-        let turn = self.turn.take().expect("running turn");
+        let mut turn = self.turn.take().expect("running turn");
         let previous_batch = std::mem::take(&mut self.batch_history);
         self.extend_history(previous_batch);
         if !turn.text.is_empty() {
-            self.extend_history(vec![NormalizedMessage::new("assistant", turn.text)]);
+            self.extend_history(vec![NormalizedMessage::new("assistant", turn.text.clone())]);
         }
         self.backfill_deadline = None;
         self.state = ActorState::CompletedIdle;
         self.idle_deadline = after(self.config.session_idle_ttl_ms);
         self.register_idle_lease();
         let recovery = turn.recovery.borrow().clone();
-        if turn
-            .events
-            .send(ActorTurnEvent::Completed { usage, recovery })
-            .is_err()
-        {
+        let event = ActorTurnEvent::Completed { usage, recovery };
+        if let Some(key) = turn.idempotency_key.take() {
+            turn.recorded_events.push(event.clone());
+            self.record_completed_tool_turn(
+                key,
+                CachedTurnOutcome {
+                    response_id: turn.response_id.clone(),
+                    model: turn.model_name.clone(),
+                    recovery: turn.recovery.borrow().clone(),
+                    events: turn.recorded_events,
+                },
+            );
+        }
+        if turn.events.send(event).is_err() {
             self.abort_disconnected_consumer().await;
         }
         Ok(())
@@ -1615,19 +1928,31 @@ impl TodaySessionActor {
     }
 
     fn fresh_messages(&self, mut messages: Vec<NormalizedMessage>) -> Vec<NormalizedMessage> {
-        if messages.len() < 2 {
+        if messages.len() < 2 || self.history.is_empty() {
             return messages;
         }
-        let same = |a: &NormalizedMessage, b: &NormalizedMessage| {
-            a.role == b.role && a.content == b.content
+        let incoming: Vec<([u8; 32], usize)> = messages.iter().map(message_fingerprint).collect();
+        let same = |entry: &HistoryEntry,
+                    (msg, (fp, len)): (&NormalizedMessage, &([u8; 32], usize))| {
+            entry.original_len == *len && entry.message.role == msg.role && entry.fingerprint == *fp
         };
+        if messages.len() >= self.history.len()
+            && self
+                .history
+                .iter()
+                .zip(messages.iter().zip(&incoming))
+                .all(|(entry, pair)| same(entry, pair))
+        {
+            messages.drain(..self.history.len());
+            return messages;
+        }
         let overlap = (1..=self.history.len().min(messages.len()))
             .rev()
             .find(|&len| {
                 self.history[self.history.len() - len..]
                     .iter()
-                    .zip(&messages)
-                    .all(|(a, b)| same(a, b))
+                    .zip(messages.iter().zip(&incoming))
+                    .all(|(entry, pair)| same(entry, pair))
             })
             .unwrap_or_default();
         messages.drain(..overlap);
@@ -1635,19 +1960,16 @@ impl TodaySessionActor {
     }
 
     fn extend_history(&mut self, messages: Vec<NormalizedMessage>) {
-        self.history.extend(messages.into_iter().map(|mut message| {
-            if message.content.len() > HISTORY_BYTES / 2 {
-                message.content = truncate_tool_result(&message.content, HISTORY_BYTES / 2);
-            }
-            message
-        }));
+        self.history
+            .extend(messages.into_iter().map(HistoryEntry::from_message));
         let mut bytes = 0usize;
         let keep = self
             .history
             .iter()
             .rev()
-            .take_while(|message| {
-                bytes = bytes.saturating_add(message.content.len() + message.role.len() + 4);
+            .take_while(|entry| {
+                bytes = bytes
+                    .saturating_add(entry.message.content.len() + entry.message.role.len() + 4);
                 bytes <= HISTORY_BYTES
             })
             .count();
@@ -1657,9 +1979,16 @@ impl TodaySessionActor {
     fn register_response(&self, response_id: &str, session_key: Option<String>) {
         self.update_routes(|routes, actor| {
             routes.responses.insert(response_id.into(), actor.clone());
+            routes.known_responses.insert(response_id.into(), ());
             if let Some(key) = session_key {
                 routes.sessions.entry(key).or_insert(actor);
             }
+        });
+    }
+
+    fn record_completed_tool_turn(&self, key: ToolIdempotencyKey, outcome: CachedTurnOutcome) {
+        self.update_routes(|routes, _| {
+            routes.completed_tool_turns.insert(key, outcome);
         });
     }
 
@@ -1694,6 +2023,20 @@ impl Drop for TodaySessionActor {
         self.ws.take();
         self.binding.take();
         self.remove_all_routes();
+    }
+}
+
+fn replay_outcome(outcome: CachedTurnOutcome) -> TurnSubscription {
+    let (tx, rx) = mpsc::unbounded_channel();
+    for event in outcome.events {
+        let _ = tx.send(event);
+    }
+    let (_recovery_tx, recovery) = watch::channel(outcome.recovery);
+    TurnSubscription {
+        response_id: outcome.response_id,
+        model: outcome.model,
+        events: rx,
+        recovery,
     }
 }
 
@@ -1777,6 +2120,8 @@ mod tests {
         let (events, rx) = mpsc::unbounded_channel();
         let (recovery, _) = watch::channel(RecoveryMeta::default());
         actor.turn = Some(ActiveTurn {
+            response_id: "resp-test".into(),
+            model_name: "glm-5.3".into(),
             events,
             recovery,
             deadline: after(60_000),
@@ -1784,6 +2129,10 @@ mod tests {
             required_retry: false,
             pump_count: 0,
             backfill_reconnects: 0,
+            backfill_polls: 0,
+            ws_live_progress: false,
+            idempotency_key: None,
+            recorded_events: Vec::new(),
         });
         actor.mapper = Some(ToolMapper::new(&[], &ToolChoiceSpec::Auto, false).unwrap());
         actor.cursor = RunCursor {

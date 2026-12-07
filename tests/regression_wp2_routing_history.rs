@@ -35,7 +35,6 @@ fn outputs(response: &Value) -> Vec<Value> {
 }
 
 #[tokio::test]
-#[ignore = "pending WP2: F02"]
 async fn f02_distinct_session_headers_with_same_cache_key_route_to_distinct_actors() {
     let gw = Gateway::start(Scenario::Simple).await;
     for (header_name, session, input) in [
@@ -70,7 +69,6 @@ async fn f02_distinct_session_headers_with_same_cache_key_route_to_distinct_acto
 }
 
 #[tokio::test]
-#[ignore = "pending WP2: F03"]
 async fn f03_tool_continuation_applies_new_model_and_empty_tools() {
     let gateway = Gateway::start(Scenario::ToolLoop).await;
     let first: Value = gateway
@@ -130,7 +128,6 @@ async fn f03_tool_continuation_applies_new_model_and_empty_tools() {
 }
 
 #[tokio::test]
-#[ignore = "pending WP2: F10"]
 async fn f10_completed_call_id_retry_is_idempotent() {
     let gateway = Gateway::start(Scenario::ToolLoop).await;
     let first: Value = gateway
@@ -161,7 +158,6 @@ async fn f10_completed_call_id_retry_is_idempotent() {
 }
 
 #[tokio::test]
-#[ignore = "pending WP2: F10"]
 async fn f10_unknown_previous_response_id_returns_4xx() {
     let gateway = Gateway::start(Scenario::Simple).await;
     let response = gateway
@@ -184,7 +180,6 @@ async fn f10_unknown_previous_response_id_returns_4xx() {
 }
 
 #[tokio::test]
-#[ignore = "pending WP2: F10"]
 async fn f10_restart_full_transcript_ending_in_tool_result_rebuilds() {
     let gateway = Gateway::start(Scenario::Simple).await;
     let response = gateway
@@ -206,7 +201,6 @@ async fn f10_restart_full_transcript_ending_in_tool_result_rebuilds() {
 }
 
 #[tokio::test]
-#[ignore = "pending WP2: F11"]
 async fn f11_large_context_followup_does_not_reupload_history() {
     let gateway = Gateway::start(Scenario::Simple).await;
     let seed = format!("LARGE_CONTEXT_MARKER{}", "x".repeat(300 * 1024));
@@ -242,7 +236,6 @@ async fn f11_large_context_followup_does_not_reupload_history() {
 }
 
 #[tokio::test]
-#[ignore = "pending WP2: F13"]
 async fn f13_l1_reconnect_with_live_stream_bounds_history_reads() {
     let dir = tempfile::tempdir().unwrap();
     let mock = MockToday::start(Faults {
