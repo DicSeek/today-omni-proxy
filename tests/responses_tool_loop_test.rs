@@ -296,6 +296,62 @@ async fn tool_choice_none_disables_the_catalog() {
 }
 
 #[tokio::test]
+async fn empty_tools_and_none_preserve_a_reused_workspace_catalog() {
+    let gateway = Gateway::configure(Scenario::Simple, "fixture-account", |config| {
+        config.max_devices_per_account = 1;
+    })
+    .await;
+    let mut previous = Value::Null;
+    for (tool_set, choice) in [
+        (tools(), json!("auto")),
+        (json!([]), json!("auto")),
+        (tools(), json!("none")),
+        (tools(), json!("auto")),
+    ] {
+        let response: Value = gateway
+            .post(
+                PATH,
+                json!({
+                    "input": "Answer this followup", "tools": tool_set, "tool_choice": choice,
+                    "previous_response_id": previous,
+                }),
+            )
+            .await
+            .json()
+            .await
+            .unwrap();
+        previous = response["id"].clone();
+        assert_eq!(response["status"], "completed");
+    }
+    let audit = gateway.mock.audit();
+    assert_eq!(audit.requests.len(), 4);
+    assert_eq!(audit.ws_opened, 1);
+    let device = &audit.requests[0].device_id;
+    assert!(
+        audit
+            .requests
+            .iter()
+            .all(|request| &request.device_id == device)
+    );
+    assert_eq!(audit.tool_catalogs[device].len(), 2);
+    assert!(
+        audit.tool_catalogs[device]
+            .iter()
+            .all(|catalog| { catalog["tools"].as_array().unwrap().len() == 2 })
+    );
+    for request in &audit.requests[1..3] {
+        assert!(
+            request.payload["body"]["parts"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("No tools are enabled")
+        );
+    }
+    assert!(audit.acknowledgements.is_empty());
+    gateway.server.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn tool_choice_required_retries_once_and_returns_a_call() {
     assert_required_choice(json!("required"), 2).await;
 }

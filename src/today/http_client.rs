@@ -323,8 +323,16 @@ pub struct DeviceRegistration {
 
 impl DeviceRegistration {
     pub fn connector(client_machine_id: String) -> Self {
+        let suffix: String = client_machine_id
+            .chars()
+            .rev()
+            .take(12)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
         Self {
-            name: "Codex Workspace Connector".into(),
+            name: format!("Codex Workspace Connector [{suffix}]"),
             client_platform: std::env::consts::OS,
             client_type: format!("{}-connector", std::env::consts::OS),
             platform: std::env::consts::OS,

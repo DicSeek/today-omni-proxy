@@ -16,6 +16,29 @@ pub struct PromptPayload {
     pub attachment: Option<AttachmentPayload>,
 }
 
+impl PromptPayload {
+    /// Keep routing instructions inline even when the context is an attachment.
+    pub fn bind_device(&mut self, device_id: &str, mapper: &ToolMapper) {
+        if mapper.tools.is_empty() {
+            if self.text.is_empty() {
+                return;
+            }
+            let policy = if mapper.allow_cloud_web_search {
+                "No local workspace tools are enabled for this request. Do not call device tools. Cloud web search is permitted."
+            } else {
+                "No tools are enabled for this request. Respond without calling tools on any device."
+            };
+            self.text = format!("{policy}\n{}", self.text);
+            return;
+        }
+        let device = serde_json::to_string(device_id).expect("device ID serializes as a string");
+        self.text = format!(
+            "Workspace device_id: {device}. Call codex__* tools only on this device. Ignore tools on other devices, even when their names match.\n{}",
+            self.text
+        );
+    }
+}
+
 pub fn build_prompt(
     instructions: &str,
     messages: &[NormalizedMessage],

@@ -157,12 +157,14 @@ async fn probe(
     progress.complete(ProbeStage::SyncTools);
     lease.sync_tools(&jwt, &mapper).await?;
     progress.complete(ProbeStage::SendMessage);
+    let device = serde_json::to_string(lease.device_id())
+        .map_err(|_| diagnostic_error("could not prepare the probe device binding"))?;
     let request = SendMessage {
         client_message_id: Uuid::new_v4().to_string(),
         conversation_id: None,
         parts: vec![MessagePart::Text {
             text: format!(
-                "Call the device tool {CAPABILITY} with input {MARKER}. After receiving the echo, reply with it and finish."
+                "Workspace device_id: {device}. Call the device tool {CAPABILITY} only on this device with input {MARKER}. Ignore matching tools on other devices. After receiving the echo, reply with it and finish."
             ),
         }],
     };

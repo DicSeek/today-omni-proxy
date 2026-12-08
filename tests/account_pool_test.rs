@@ -2,14 +2,18 @@ mod common;
 
 use std::time::Duration;
 
-use common::mock_today_server::{Faults, MockToday};
+use common::{
+    gateway::wait_until,
+    mock_today_server::{Faults, MockToday},
+};
 use reqwest::StatusCode;
-use serde_json::json;
+use serde_json::{Value, json};
 use today_codex_gateway::{
     bridge::{
         NormalizedMessage, NormalizedTool, NormalizedTurnRequest, ToolChoiceSpec, ToolKind,
         tool_mapper::ToolMapper,
     },
+    security::secret_store::{SecretStore, StorageMode},
     today::{
         account_pool::AccountStatus,
         auth::TodayAuth,
@@ -296,7 +300,7 @@ async fn selects_model_affinity_then_quota_and_honors_preferred_account() {
 }
 
 #[tokio::test]
-async fn concurrent_catalogs_use_distinct_leases_and_reuse_hash_after_restart() {
+async fn concurrent_catalogs_use_distinct_leases_and_resync_after_restart() {
     let mock = MockToday::start(Faults::default()).await;
     let dir = tempfile::tempdir().unwrap();
     let mut config = mock.config(dir.path());
@@ -339,6 +343,10 @@ async fn concurrent_catalogs_use_distinct_leases_and_reuse_hash_after_restart() 
         audit.registrations[0]["clientMachineId"],
         audit.registrations[1]["clientMachineId"]
     );
+    assert_ne!(
+        audit.registrations[0]["name"],
+        audit.registrations[1]["name"]
+    );
     for (lease, name) in [(&a, "codex__alpha"), (&b, "codex__beta")] {
         let catalog = &audit.tool_catalogs[lease.device_id()];
         assert_eq!(catalog.len(), 1);
@@ -364,7 +372,115 @@ async fn concurrent_catalogs_use_distinct_leases_and_reuse_hash_after_restart() 
         .unwrap();
     lease.sync_tools(&jwt, &first).await.unwrap();
     assert_eq!(mock.audit().registrations.len(), 2);
+    assert_eq!(mock.audit().tool_catalogs[&id].len(), 2);
+    lease.sync_tools(&jwt, &first).await.unwrap();
+    assert_eq!(mock.audit().tool_catalogs[&id].len(), 2);
+}
+
+#[tokio::test]
+async fn empty_requests_preserve_catalog_and_rehello_forces_another_put() {
+    let mock = MockToday::start(Faults::default()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = mock.config(dir.path());
+    config.max_devices_per_account = 1;
+    let manager = mock.manager(&config);
+    MockToday::add_account(&manager, "a", 3_600);
+    let jwt = manager.accounts().jwt("a").await.unwrap();
+    let http = TodayHttpClient::new(&config).unwrap();
+    let tools = mapper("alpha");
+    let empty = ToolMapper::new(&[], &ToolChoiceSpec::Auto, false).unwrap();
+    let mut lease = manager
+        .devices()
+        .acquire("a", &jwt, &tools.tools_hash)
+        .await
+        .unwrap();
+    let id = lease.device_id().to_owned();
+    let ws = TodayWsClient::connect(&config, &http, &jwt, &id)
+        .await
+        .unwrap();
+    lease.sync_tools(&jwt, &tools).await.unwrap();
+    lease.sync_tools(&jwt, &empty).await.unwrap();
     assert_eq!(mock.audit().tool_catalogs[&id].len(), 1);
+    drop(ws);
+    wait_until(|| mock.audit().ws_closed == 1).await;
+    lease.release();
+
+    // Even when every slot has held a workspace catalog, text-only requests
+    // can reuse a slot without publishing an empty replacement catalog.
+    let mut lease = manager
+        .devices()
+        .acquire("a", &jwt, &empty.tools_hash)
+        .await
+        .unwrap();
+    assert_eq!(lease.device_id(), id);
+    let ws = TodayWsClient::connect(&config, &http, &jwt, &id)
+        .await
+        .unwrap();
+    lease.sync_tools(&jwt, &empty).await.unwrap();
+    assert_eq!(mock.audit().tool_catalogs[&id].len(), 1);
+    lease.sync_tools(&jwt, &tools).await.unwrap();
+    assert_eq!(mock.audit().tool_catalogs[&id].len(), 2);
+    drop(ws);
+    wait_until(|| mock.audit().ws_closed == 2).await;
+    let _ws = TodayWsClient::connect(&config, &http, &jwt, &id)
+        .await
+        .unwrap();
+    lease.invalidate_tool_sync().await;
+    lease.sync_tools(&jwt, &tools).await.unwrap();
+    let audit = mock.audit();
+    assert_eq!(audit.tool_catalogs[&id].len(), 3);
+    assert!(
+        audit.tool_catalogs[&id]
+            .iter()
+            .all(|catalog| { catalog["tools"][0]["capabilityId"] == "codex__alpha" })
+    );
+}
+
+#[tokio::test]
+async fn legacy_slots_get_unique_names_without_changing_machine_or_device_id() {
+    let mock = MockToday::start(Faults::default()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let config = mock.config(dir.path());
+    let manager = mock.manager(&config);
+    MockToday::add_account(&manager, "a", 3_600);
+    let jwt = manager.accounts().jwt("a").await.unwrap();
+    let tools = mapper("alpha");
+    let lease = manager
+        .devices()
+        .acquire("a", &jwt, &tools.tools_hash)
+        .await
+        .unwrap();
+    let id = lease.device_id().to_owned();
+    lease.release();
+    manager.shutdown().await;
+    drop(manager);
+    let store = SecretStore::new(dir.path().join("devices.json"), StorageMode::Plain);
+    let mut legacy: Value = store.load().unwrap().unwrap();
+    legacy["a"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("registration_version");
+    store.save(&legacy).unwrap();
+
+    let manager = mock.manager(&config);
+    let lease = manager
+        .devices()
+        .acquire("a", &jwt, &tools.tools_hash)
+        .await
+        .unwrap();
+    assert_eq!(lease.device_id(), id);
+    let audit = mock.audit();
+    assert_eq!(audit.registrations.len(), 2);
+    assert_eq!(
+        audit.registrations[0]["clientMachineId"],
+        audit.registrations[1]["clientMachineId"]
+    );
+    assert!(
+        audit.registrations[1]["name"]
+            .as_str()
+            .unwrap()
+            .contains('[')
+    );
 }
 
 #[tokio::test]

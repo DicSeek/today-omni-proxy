@@ -5,7 +5,7 @@
 - `/v1/responses` 支持 SSE、非流式 JSON、思考摘要、并行函数调用和 `apply_patch` 等自由格式工具。多行工具输入按原文传递。
 - `/v1/chat/completions` 支持流式和非流式工具调用，并通过 `reasoning_content` 返回思考内容。
 - `/v1/models` 汇总内置模型别名、完整 `model.*` ID 和账号池已记录的可用模型。`/health`、`/health/live`、`/health/ready` 分别提供综合状态、进程存活探针与就绪状态（含活跃账号与设备槽位检查）。
-- `/ui` 提供零外部依赖的极简中文 Web 管理页（支持账号登录/导入/删除、额度刷新、`probe-tools` 端到端探针自检（默认 30 秒超时，取决于上游响应）与 Codex 配置一键复制），双击 `today-gw.exe` 可直接启动网关并自动打开管理页。
+- `/ui` 提供零外部依赖的极简中文 Web 管理页（支持账号登录/导入/删除、额度刷新、`probe-tools` 端到端探针自检与 Codex 配置一键复制），双击 `today-gw.exe` 可直接启动网关并自动打开管理页。
 - 多轮调用在同一个 Today 会话内复用 WebSocket。网关支持流中补帧、挂起断线重建、多账号调度、JWT 后台预刷新以及 SSE 15 秒低频注释心跳（仅用于传输保活，是否重置特定客户端空闲超时以实测为准）。
 
 项目以 **GNU General Public License v3.0 only**（`GPL-3.0-only`）发布，完整条款见 [LICENSE](LICENSE)。
@@ -49,7 +49,7 @@ Windows 下凭据通过当前用户 DPAPI 加密保存。默认目录为 `%LOCAL
 today-gw status
 today-gw status --refresh-quota --json
 
-# 验证原生设备工具注册、WebSocket、回调和最终回复
+# 验证原生设备工具注册、WebSocket、回调和最终回复（默认超时 35 秒）
 today-gw probe-tools --account work --model glm-5.3 --timeout-sec 10 --json
 
 # 通过环境变量向网关和同一 PowerShell 环境下启动的 Codex 提供本地 API Key
@@ -135,6 +135,10 @@ codex -c model_provider=today -c model=deepseek-v4.1-flash
 网关对 OTP 按规范化手机号执行服务端 60 秒冷却，同一网关实例还执行 5 秒全局短信发送间隔。上游 429、403、451、challenge/CAPTCHA、连续 5 次服务器或传输错误会触发全局出站熔断；429 冷却遵循 `Retry-After`，请求不会自动切换到另一个账号重发。账号收到 403/451 或封禁、人机验证提示时会隔离，429 会冷却；WebSocket 原生工具结果续传前会再次检查账号状态。
 
 代理采用显式配置且失败关闭。HTTP 与 WebSocket 共用同一账号路由，账号 Cookie Jar 按标签隔离。网关保持正常 TLS 校验，不模拟浏览器 TLS 指纹。
+
+工具请求的提示会明确绑定当前会话租用的 `device_id`，新设备及旧槽位升级注册时使用带唯一机器 ID 后缀的设备名。设备注册默认使用本机平台（例如 Windows 上的 `windows-connector` / `windows`）。用 `probe-tools --json` 验证完整工具往返后再判断是否需要平台兼容配置。
+
+空工具请求（包括 `tools: []`、`tool_choice: "none"`）不会向设备写入空目录，因此不会清掉该槽位先前注册的工作区工具；本轮是否允许执行工具由本轮工具映射和提示约束。持久化的 `synced_hash` 仅用于选择槽位；每次新租约或 WebSocket 重连后，非空目录都会在 hello 成功后重新上传，仅在同一连接内复用已确认的同步结果。
 
 `status` 读取持久化的账号和注册设备记录。运行中的会话和设备占用可通过 `/health` 查看。两个推理端点的单个 JSON 请求体上限为 16 MiB。
 

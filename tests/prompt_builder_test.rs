@@ -3,12 +3,46 @@ mod common;
 use common::mock_today_server::{Faults, MockToday};
 use today_codex_gateway::{
     bridge::{
-        ActorTurnEvent, NormalizedMessage, NormalizedTurnRequest, ToolChoiceSpec,
+        ActorTurnEvent, NormalizedMessage, NormalizedTool, NormalizedTurnRequest, ToolChoiceSpec,
+        ToolKind,
         prompt_builder::{ANTI_HIJACK_PREFIX, build_prompt, truncate_tool_result},
         tool_mapper::ToolMapper,
     },
     config::MsgApiVersion,
 };
+
+#[test]
+fn leased_device_binding_stays_inline_with_context_attachments() {
+    let mapper = ToolMapper::new(
+        &[NormalizedTool {
+            name: "exec_command".into(),
+            kind: ToolKind::Function,
+            description: "Run local commands".into(),
+            parameters: serde_json::json!({"type": "object"}),
+            format: None,
+        }],
+        &ToolChoiceSpec::Auto,
+        false,
+    )
+    .unwrap();
+    for threshold in [0, usize::MAX] {
+        let mut prompt = build_prompt(
+            "",
+            &[NormalizedMessage::new("user", "Read the workspace")],
+            &ToolChoiceSpec::Auto,
+            &mapper,
+            threshold,
+        );
+        prompt.bind_device("device-current", &mapper);
+        assert!(
+            prompt
+                .text
+                .starts_with("Workspace device_id: \"device-current\".")
+        );
+        assert!(prompt.text.contains("Ignore tools on other devices"));
+        assert_eq!(prompt.attachment.is_some(), threshold == 0);
+    }
+}
 
 #[test]
 fn prefix_and_attachment_preserve_the_full_context() {

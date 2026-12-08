@@ -93,9 +93,17 @@ async fn non_first_parallel_tools_keep_websocket_alive_for_five_rounds() {
     assert_eq!(audit.requests.len(), 2);
     assert_eq!(audit.requests[0].payload["target"]["type"], "new_task");
     assert!(audit.requests[1].payload["conversationId"].is_string());
-    assert_eq!(
-        audit.requests[1].payload["body"]["parts"][0]["text"],
-        "Next question"
+    for request in &audit.requests {
+        let text = request.payload["body"]["parts"][0]["text"]
+            .as_str()
+            .unwrap();
+        assert!(text.contains(&format!("Workspace device_id: \"{}\"", request.device_id)));
+    }
+    assert!(
+        audit.requests[1].payload["body"]["parts"][0]["text"]
+            .as_str()
+            .unwrap()
+            .ends_with("Next question")
     );
     assert_eq!(audit.tool_catalogs[&audit.requests[0].device_id].len(), 1);
 }
@@ -127,7 +135,7 @@ async fn l1_reconnects_and_backfills_only_the_interrupted_run() {
     assert_eq!(audit.ws_opened, 2);
     assert_eq!(audit.history_reads, 1);
     assert_eq!(audit.requests.len(), 1);
-    assert_eq!(audit.tool_catalogs[&audit.requests[0].device_id].len(), 1);
+    assert_eq!(audit.tool_catalogs[&audit.requests[0].device_id].len(), 2);
 }
 
 #[tokio::test]

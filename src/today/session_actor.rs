@@ -1001,6 +1001,7 @@ impl TodaySessionActor {
                     &device_id,
                 )
                 .await?;
+                lease.invalidate_tool_sync().await;
                 self.ws = Some(ws);
             }
             let res =
@@ -1094,6 +1095,7 @@ impl TodaySessionActor {
                         continue;
                     }
                 };
+                lease.invalidate_tool_sync().await;
                 if let Err(error) =
                     sync_tools_with_retry(&self.accounts, &account, &mut jwt, &mut lease, mapper)
                         .await
@@ -1179,18 +1181,23 @@ impl TodaySessionActor {
         new_task: bool,
     ) -> Result<(), TodayHttpError> {
         let mapper = self.mapper.as_ref().expect("turn has a tool mapper");
+        let lease = self.binding.as_ref().expect("connected actor has a lease");
         let supports_attachments = self.config.msg_api_version != MsgApiVersion::V3;
         let make_prompt = |threshold| {
-            if new_task || !instructions.is_empty() || self.tool_choice != ToolChoiceSpec::Auto {
-                build_prompt(instructions, messages, &self.tool_choice, mapper, threshold)
-            } else {
-                let text = messages
-                    .iter()
-                    .map(|message| message.content.as_str())
-                    .collect::<Vec<_>>()
-                    .join("\n\n");
-                split_prompt(text, ANTI_HIJACK_PREFIX, "", threshold)
-            }
+            let mut prompt =
+                if new_task || !instructions.is_empty() || self.tool_choice != ToolChoiceSpec::Auto
+                {
+                    build_prompt(instructions, messages, &self.tool_choice, mapper, threshold)
+                } else {
+                    let text = messages
+                        .iter()
+                        .map(|message| message.content.as_str())
+                        .collect::<Vec<_>>()
+                        .join("\n\n");
+                    split_prompt(text, ANTI_HIJACK_PREFIX, "", threshold)
+                };
+            prompt.bind_device(lease.device_id(), mapper);
+            prompt
         };
         let threshold = if supports_attachments {
             self.config.attachment_threshold_bytes
@@ -1624,6 +1631,7 @@ impl TodaySessionActor {
                     &device_id,
                 )
                 .await?;
+                lease.invalidate_tool_sync().await;
                 sync_tools_with_retry(&self.accounts, &account_id, &mut jwt, &mut lease, mapper)
                     .await?;
                 let history = list_messages_with_retry(

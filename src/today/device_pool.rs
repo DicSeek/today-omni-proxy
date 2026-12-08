@@ -21,10 +21,14 @@ use super::{
     http_client::{DeviceRegistration, HttpErrorKind, TodayHttpClient, TodayHttpError},
 };
 
+const REGISTRATION_VERSION: u8 = 1;
+
 #[derive(Clone, Default, Serialize, Deserialize)]
 struct DeviceSlot {
     id: Option<String>,
     synced_hash: Option<String>,
+    #[serde(default)]
+    registration_version: u8,
 }
 
 #[derive(Default)]
@@ -61,7 +65,9 @@ pub(crate) struct LeaseReservation {
     pool: DevicePool,
     account_id: String,
     index: usize,
-    catalog_lock: AsyncMutex<()>,
+    // Only a successful PUT on the current WebSocket can populate this cache.
+    // The persisted hash is a slot-selection hint, never proof of cloud state.
+    catalog_lock: AsyncMutex<Option<String>>,
 }
 
 impl DevicePool {
@@ -190,7 +196,7 @@ impl DevicePool {
         jwt: &str,
         tools_hash: &str,
     ) -> Result<Option<DeviceLease>, TodayHttpError> {
-        let (index, id) = {
+        let (index, id, registration_version) = {
             let mut devices = self.0.devices.lock().unwrap();
             if devices.draining.contains(account_id) {
                 return Err(account_removed_error());
@@ -215,19 +221,20 @@ impl DevicePool {
                 return Ok(None);
             };
             let id = slots.get(index).and_then(|slot| slot.id.clone());
+            let registration_version = slots.get(index).map_or(0, |slot| slot.registration_version);
             devices.leased.insert((account_id.to_owned(), index));
-            (index, id)
+            (index, id, registration_version)
         };
         let mut lease = DeviceLease {
             reservation: Arc::new(LeaseReservation {
                 pool: self.clone(),
                 account_id: account_id.into(),
                 index,
-                catalog_lock: AsyncMutex::new(()),
+                catalog_lock: AsyncMutex::new(None),
             }),
             device_id: id.unwrap_or_default(),
         };
-        if lease.device_id.is_empty() {
+        if lease.device_id.is_empty() || registration_version < REGISTRATION_VERSION {
             let digest = hex::encode(Sha256::digest(format!("{account_id}\0{index}").as_bytes()));
             let registration = DeviceRegistration::connector(format!("codex-{}", &digest[..32]));
             let id = self.0.http.register_device(jwt, &registration).await?;
@@ -241,10 +248,11 @@ impl DevicePool {
                     slots.resize_with(index + 1, DeviceSlot::default);
                 }
                 let slot = slots.get_mut(index).ok_or_else(account_removed_error)?;
-                *slot = DeviceSlot {
-                    id: Some(id.clone()),
-                    synced_hash: None,
-                };
+                if slot.id.as_deref() != Some(id.as_str()) {
+                    slot.synced_hash = None;
+                }
+                slot.id = Some(id.clone());
+                slot.registration_version = REGISTRATION_VERSION;
                 Ok(())
             })?;
             lease.device_id = id;
@@ -266,6 +274,11 @@ impl DeviceLease {
 
     pub(crate) fn pin(&self) -> Arc<LeaseReservation> {
         self.reservation.clone()
+    }
+
+    /// Call after every successful WebSocket hello, including recovery.
+    pub async fn invalidate_tool_sync(&mut self) {
+        *self.reservation.catalog_lock.lock().await = None;
     }
 
     /// The caller completes the WebSocket hello handshake before synchronizing the catalog.
@@ -297,7 +310,7 @@ impl LeaseReservation {
         device_id: &str,
         mapper: &ToolMapper,
     ) -> Result<(), TodayHttpError> {
-        let _guard = self.catalog_lock.lock().await;
+        let mut verified_hash = self.catalog_lock.lock().await;
         let pool = &self.pool;
         let index = self.index;
         let old_hash = {
@@ -311,9 +324,17 @@ impl LeaseReservation {
                 .and_then(|slots| slots.get(index))
                 .and_then(|slot| slot.synced_hash.clone())
         };
-        if old_hash.as_deref() == Some(&mapper.tools_hash) {
+        // Empty requests must never erase a workspace catalog, including one
+        // whose persisted hash is missing or stale. Invocation policy remains
+        // enforced by the request's mapper in the session actor.
+        if mapper.tools.is_empty() {
+            *verified_hash = None;
             return Ok(());
         }
+        if verified_hash.as_deref() == Some(&mapper.tools_hash) {
+            return Ok(());
+        }
+        *verified_hash = None;
         if old_hash.is_some() {
             self.update_slots(|slots| {
                 let slot = slots.get_mut(index).ok_or_else(account_removed_error)?;
@@ -346,7 +367,9 @@ impl LeaseReservation {
             let slot = slots.get_mut(index).ok_or_else(account_removed_error)?;
             slot.synced_hash = Some(mapper.tools_hash.clone());
             Ok(())
-        })
+        })?;
+        *verified_hash = Some(mapper.tools_hash.clone());
+        Ok(())
     }
 
     fn update_slots(
