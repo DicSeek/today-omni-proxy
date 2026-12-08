@@ -12,15 +12,14 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::bridge::{
-    ActorTurnEvent, NormalizedMessage, NormalizedTurnRequest, TokenUsage, ToolCallItem, ToolKind,
-    ToolOutputItem,
+    ActorTurnEvent, NormalizedTurnRequest, TokenUsage, ToolCallItem, ToolKind, ToolOutputItem,
 };
 
 use super::{
     GatewayState,
     protocol::{
-        ApiError, InputItem, dispatch, field, history_arguments, normalize_tools, session_key, sse,
-        text_content, tool_arguments, tool_choice, with_recovery,
+        ApiError, InputItem, dispatch, field, history_arguments, message_content, normalize_tools,
+        session_key, sse, tool_arguments, tool_choice, with_recovery,
     },
 };
 
@@ -53,12 +52,12 @@ pub(super) async fn handle(
     for message in &body.messages {
         let role = field(message, "role")?;
         match role {
-            "system" | "developer" => instructions.push(text_content(&message["content"])?),
+            "system" | "developer" => {
+                instructions.push(message_content(role, &message["content"])?.text)
+            }
             "user" | "assistant" => {
-                let content = text_content(&message["content"])?;
-                if !content.is_empty() || role == "user" {
-                    items.push(InputItem::Message(NormalizedMessage::new(role, content)));
-                }
+                let content = message_content(role, &message["content"])?;
+                items.push(InputItem::Message(content));
                 if role == "assistant"
                     && let Some(calls) = message["tool_calls"].as_array()
                 {
@@ -81,7 +80,7 @@ pub(super) async fn handle(
             }
             "tool" => items.push(InputItem::Output(ToolOutputItem {
                 call_id: field(message, "tool_call_id")?.into(),
-                output: text_content(&message["content"])?.into(),
+                output: message_content(role, &message["content"])?.text.into(),
                 is_error: message["is_error"].as_bool().unwrap_or_default(),
             })),
             _ => return Err(ApiError::invalid("Unsupported Chat message role")),
@@ -99,7 +98,13 @@ pub(super) async fn handle(
         instructions_specified,
         ..Default::default()
     };
-    let mut turn = dispatch(&state.sessions, request, items).await?;
+    let mut turn = dispatch(
+        &state.sessions,
+        request,
+        items,
+        state.config.msg_api_version,
+    )
+    .await?;
     let projection = Projection {
         id: turn.response_id.replacen("resp_", "chatcmpl-", 1),
         model: turn.model.clone(),

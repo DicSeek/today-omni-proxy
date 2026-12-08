@@ -18,11 +18,14 @@ use uuid::Uuid;
 
 use crate::{
     bridge::{
-        ActorTurnEvent, NormalizedMessage, NormalizedTool, NormalizedTurnRequest, RecoveryMeta,
-        RecoveryMode, TokenUsage, ToolCallItem, ToolChoiceSpec, ToolOutputItem,
+        ActorTurnEvent, MessageImage, NormalizedMessage, NormalizedTool, NormalizedTurnRequest,
+        RecoveryMeta, RecoveryMode, TokenUsage, ToolCallItem, ToolChoiceSpec, ToolOutputItem,
         fallback_parser::{has_interruption_marker, parse_fallback_calls},
+        history_fingerprint,
+        media::{IMAGES_REQUIRE_V1, ImageError, images_to_skip, load_image, prepare_images},
         prompt_builder::{
-            ANTI_HIJACK_PREFIX, PromptPayload, build_prompt, split_prompt, truncate_tool_result,
+            AttachmentPayload, PromptPayload, build_followup_prompt, build_prompt,
+            truncate_tool_result,
         },
         tool_mapper::ToolMapper,
     },
@@ -45,6 +48,8 @@ const HISTORY_BYTES: usize = 512 * 1024;
 const REBUILD_INSTRUCTION_BYTES: usize = 128 * 1024;
 const IDEMPOTENCY_CACHE_CAPACITY: usize = 256;
 const KNOWN_RESPONSES_CAPACITY: usize = 1024;
+const IMAGE_UPLOAD_CACHE_CAPACITY: usize = 64;
+const IMAGE_UPLOAD_CACHE_TTL: Duration = Duration::from_secs(30 * 60);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ActorState {
@@ -76,11 +81,23 @@ impl TurnSubscription {
 enum Command {
     Turn {
         request: Box<NormalizedTurnRequest>,
-        reply: oneshot::Sender<Result<TurnSubscription, TodayHttpError>>,
+        idempotency_key: Option<ToolIdempotencyKey>,
+        reply: oneshot::Sender<Result<TurnSubscription, TurnDispatchError>>,
     },
     Preempt {
         reply: oneshot::Sender<bool>,
     },
+}
+
+pub(crate) enum TurnDispatchError {
+    Today(TodayHttpError),
+    InvalidImage(ImageError),
+}
+
+impl From<TodayHttpError> for TurnDispatchError {
+    fn from(error: TodayHttpError) -> Self {
+        Self::Today(error)
+    }
 }
 
 enum TurnSetupError {
@@ -142,9 +159,10 @@ impl<K: Clone + Eq + Hash, V> LruCache<K, V> {
 }
 
 #[derive(Clone, Eq, Hash, PartialEq)]
-struct ToolIdempotencyKey {
+pub(crate) struct ToolIdempotencyKey {
     session_key: Option<String>,
     outputs: Vec<(String, [u8; 32], bool)>,
+    history: [u8; 32],
 }
 
 #[derive(Clone)]
@@ -155,54 +173,36 @@ struct CachedTurnOutcome {
     events: Vec<ActorTurnEvent>,
 }
 
-fn tool_idempotency_key(
-    outputs: &[ToolOutputItem],
-    session_key: Option<&str>,
-) -> ToolIdempotencyKey {
-    let mut items: Vec<(String, [u8; 32], bool)> = outputs
-        .iter()
-        .map(|output| {
-            let encoded = serde_json::to_vec(&output.output).unwrap_or_default();
-            let digest: [u8; 32] = Sha256::digest(&encoded).into();
-            (output.call_id.clone(), digest, output.is_error)
-        })
-        .collect();
-    items.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-    ToolIdempotencyKey {
-        session_key: session_key.map(str::to_owned),
-        outputs: items,
-    }
-}
-
-fn message_fingerprint(message: &NormalizedMessage) -> ([u8; 32], usize) {
-    let mut hasher = Sha256::new();
-    hasher.update(message.role.len().to_le_bytes());
-    hasher.update(message.role.as_bytes());
-    hasher.update(message.content.len().to_le_bytes());
-    hasher.update(message.content.as_bytes());
-    (hasher.finalize().into(), message.content.len())
-}
-
-#[derive(Clone)]
-struct HistoryEntry {
-    message: NormalizedMessage,
-    fingerprint: [u8; 32],
-    original_len: usize,
-}
-
-impl HistoryEntry {
-    fn from_message(mut message: NormalizedMessage) -> Self {
-        let (fingerprint, original_len) = message_fingerprint(&message);
-        if message.content.len() > HISTORY_BYTES / 2 {
-            message.content = truncate_tool_result(&message.content, HISTORY_BYTES / 2);
-        }
+impl ToolIdempotencyKey {
+    pub(crate) fn new<'a>(
+        outputs: impl IntoIterator<Item = &'a ToolOutputItem>,
+        session_key: Option<&str>,
+        history: [u8; 32],
+    ) -> Self {
+        let mut items: Vec<(String, [u8; 32], bool)> = outputs
+            .into_iter()
+            .map(|output| {
+                let encoded = serde_json::to_vec(&output.output).unwrap_or_default();
+                let digest: [u8; 32] = Sha256::digest(&encoded).into();
+                (output.call_id.clone(), digest, output.is_error)
+            })
+            .collect();
+        items.sort_unstable();
         Self {
-            message,
-            fingerprint,
-            original_len,
+            session_key: session_key.map(str::to_owned),
+            outputs: items,
+            history,
         }
     }
 }
+
+struct CachedUpload {
+    uploaded_file: Value,
+    expires_at: Instant,
+    account_revision: u64,
+}
+
+type ImageUploadCache = LruCache<(String, String), Arc<AsyncMutex<Option<CachedUpload>>>>;
 
 struct Routes {
     actors: HashMap<String, ActorHandle>,
@@ -236,6 +236,7 @@ struct ManagerInner {
     devices: DevicePool,
     http: TodayHttpClient,
     routes: Mutex<Routes>,
+    image_uploads: Mutex<ImageUploadCache>,
     stop: watch::Sender<bool>,
     shutdown: AsyncMutex<()>,
 }
@@ -266,6 +267,7 @@ impl SessionManager {
             devices,
             http,
             routes: Mutex::default(),
+            image_uploads: Mutex::new(LruCache::new(IMAGE_UPLOAD_CACHE_CAPACITY)),
             stop: watch::channel(false).0,
             shutdown: AsyncMutex::default(),
         })))
@@ -297,29 +299,25 @@ impl SessionManager {
     pub(crate) fn pending_tool_calls<'a>(
         &self,
         ids: impl IntoIterator<Item = &'a str>,
-    ) -> HashSet<&'a str> {
+    ) -> HashSet<String> {
         let routes = self.0.routes.lock().unwrap();
         ids.into_iter()
             .filter(|id| routes.calls.contains_key(*id))
+            .map(str::to_owned)
             .collect()
     }
 
     pub(crate) fn lookup_idempotent_tool_outputs(
         &self,
-        outputs: &[ToolOutputItem],
-        session_key: Option<&str>,
+        key: &ToolIdempotencyKey,
     ) -> Option<TurnSubscription> {
-        if outputs.is_empty() {
-            return None;
-        }
-        let key = tool_idempotency_key(outputs, session_key);
         let outcome = self
             .0
             .routes
             .lock()
             .unwrap()
             .completed_tool_turns
-            .get(&key)
+            .get(key)
             .cloned()?;
         Some(replay_outcome(outcome))
     }
@@ -342,10 +340,46 @@ impl SessionManager {
         &self,
         request: NormalizedTurnRequest,
     ) -> Result<TurnSubscription, TodayHttpError> {
+        let key = (!request.tool_outputs.is_empty()).then(|| {
+            ToolIdempotencyKey::new(
+                &request.tool_outputs,
+                request.session_key.as_deref(),
+                history_fingerprint(&request.messages),
+            )
+        });
+        self.dispatch_turn_with_key(request, key)
+            .await
+            .map_err(|error| match error {
+                TurnDispatchError::Today(error) => error,
+                TurnDispatchError::InvalidImage(error) => {
+                    let mut error =
+                        TodayHttpError::new(HttpErrorKind::Configuration, error.message());
+                    error.status = Some(StatusCode::BAD_REQUEST);
+                    error
+                }
+            })
+    }
+
+    pub(crate) async fn dispatch_turn_with_key(
+        &self,
+        request: NormalizedTurnRequest,
+        idempotency_key: Option<ToolIdempotencyKey>,
+    ) -> Result<TurnSubscription, TurnDispatchError> {
+        if self.0.config.msg_api_version == MsgApiVersion::V3
+            && request
+                .messages
+                .iter()
+                .any(|message| !message.images.is_empty())
+        {
+            return Err(
+                TodayHttpError::new(HttpErrorKind::Configuration, IMAGES_REQUIRE_V1).into(),
+            );
+        }
+        let idempotency_key = idempotency_key.filter(|_| !request.tool_outputs.is_empty());
         let actor = {
             let mut routes = self.0.routes.lock().unwrap();
             if *self.0.stop.borrow() {
-                return Err(actor_error("Today session manager is shutting down"));
+                return Err(actor_error("Today session manager is shutting down").into());
             }
             if !request.tool_outputs.is_empty() {
                 let mut actors = request.tool_outputs.iter().map(|output| {
@@ -360,20 +394,21 @@ impl SessionManager {
                             if candidate?.id != found.id {
                                 return Err(actor_error(
                                     "tool outputs belong to different Today sessions",
-                                ));
+                                )
+                                .into());
                             }
                         }
                         found.clone()
                     }
                     Err(err) => {
-                        let key = tool_idempotency_key(
-                            &request.tool_outputs,
-                            request.session_key.as_deref(),
-                        );
-                        if let Some(outcome) = routes.completed_tool_turns.get(&key).cloned() {
+                        if let Some(outcome) = idempotency_key
+                            .as_ref()
+                            .and_then(|key| routes.completed_tool_turns.get(key))
+                            .cloned()
+                        {
                             return Ok(replay_outcome(outcome));
                         }
-                        return Err(err);
+                        return Err(err.into());
                     }
                 }
             } else if let Some(prev_id) = request.previous_response_id.as_ref() {
@@ -395,7 +430,7 @@ impl SessionManager {
                         self.spawn_actor(&mut routes, request.session_key.as_deref())
                     }
                 } else {
-                    return Err(actor_error("unknown previous_response_id"));
+                    return Err(actor_error("unknown previous_response_id").into());
                 }
             } else if let Some(actor) = request
                 .session_key
@@ -413,6 +448,7 @@ impl SessionManager {
             .sender
             .send(Command::Turn {
                 request: Box::new(request),
+                idempotency_key,
                 reply,
             })
             .await
@@ -493,7 +529,8 @@ pub struct TodaySessionActor {
     tools: Vec<NormalizedTool>,
     tool_choice: ToolChoiceSpec,
     instructions: String,
-    history: Vec<HistoryEntry>,
+    history: Vec<NormalizedMessage>,
+    history_fingerprints: Vec<[u8; 32]>,
     batch_history: Vec<NormalizedMessage>,
     conversation_id: Option<String>,
     cursor: RunCursor,
@@ -529,6 +566,7 @@ impl TodaySessionActor {
             tool_choice: ToolChoiceSpec::Auto,
             instructions: String::new(),
             history: Vec::new(),
+            history_fingerprints: Vec::new(),
             batch_history: Vec::new(),
             conversation_id: None,
             cursor: RunCursor::default(),
@@ -625,16 +663,22 @@ impl TodaySessionActor {
                     let _ = reply.send(false);
                 }
             }
-            Command::Turn { request, reply } => {
-                self.handle_turn_command(*request, reply).await;
+            Command::Turn {
+                request,
+                idempotency_key,
+                reply,
+            } => {
+                self.handle_turn_command(*request, idempotency_key, reply)
+                    .await;
             }
         }
     }
 
     async fn handle_turn_command(
         &mut self,
-        request: NormalizedTurnRequest,
-        mut reply: oneshot::Sender<Result<TurnSubscription, TodayHttpError>>,
+        mut request: NormalizedTurnRequest,
+        idempotency_key: Option<ToolIdempotencyKey>,
+        mut reply: oneshot::Sender<Result<TurnSubscription, TurnDispatchError>>,
     ) {
         if reply.is_closed() {
             return;
@@ -650,11 +694,12 @@ impl TodaySessionActor {
         if !allowed {
             let _ = reply.send(Err(actor_error(
                 "Today session is busy or waiting for tool outputs",
-            )));
+            )
+            .into()));
             return;
         }
         if let Err(error) = self.validate_outputs(&request.tool_outputs) {
-            let _ = reply.send(Err(error));
+            let _ = reply.send(Err(error.into()));
             return;
         }
         let mapper = if request.tool_outputs.is_empty() {
@@ -668,7 +713,8 @@ impl TodaySessionActor {
                     let _ = reply.send(Err(TodayHttpError::new(
                         HttpErrorKind::Configuration,
                         &error.to_string(),
-                    )));
+                    )
+                    .into()));
                     return;
                 }
             }
@@ -693,7 +739,8 @@ impl TodaySessionActor {
                         let _ = reply.send(Err(TodayHttpError::new(
                             HttpErrorKind::Configuration,
                             &error.to_string(),
-                        )));
+                        )
+                        .into()));
                         return;
                     }
                 }
@@ -701,6 +748,18 @@ impl TodaySessionActor {
                 None
             }
         };
+        let image_result = tokio::select! {
+            biased;
+            _ = reply.closed() => return,
+            result = self.prepare_turn_images(&mut request) => result,
+        };
+        if let Err(error) = image_result {
+            if self.state == ActorState::Idle && request.session_key.is_none() {
+                self.state = ActorState::Failed;
+            }
+            let _ = reply.send(Err(TurnDispatchError::InvalidImage(error)));
+            return;
+        }
         let response_id = format!("resp_{}", Uuid::new_v4().simple());
         let (events, receiver) = mpsc::unbounded_channel();
         let (recovery, recovery_updates) = watch::channel(RecoveryMeta::default());
@@ -711,8 +770,6 @@ impl TodaySessionActor {
         } else {
             requested_model
         };
-        let idempotency_key = (!request.tool_outputs.is_empty())
-            .then(|| tool_idempotency_key(&request.tool_outputs, session_key.as_deref()));
         let turn = ActiveTurn {
             response_id: response_id.clone(),
             model_name: model_name.clone(),
@@ -768,11 +825,11 @@ impl TodaySessionActor {
                 }
             }
             Err(TurnSetupError::ResumeRateLimited(error)) => {
-                let _ = reply.send(Err(error));
+                let _ = reply.send(Err(error.into()));
             }
             Err(TurnSetupError::Failed(error)) => {
                 self.fail(&error.to_string());
-                let _ = reply.send(Err(error));
+                let _ = reply.send(Err(error.into()));
             }
         }
     }
@@ -804,6 +861,34 @@ impl TodaySessionActor {
         Ok(())
     }
 
+    async fn prepare_turn_images(
+        &self,
+        request: &mut NormalizedTurnRequest,
+    ) -> Result<(), ImageError> {
+        if !request.tool_outputs.is_empty() || request.messages.len() > 1 {
+            self.drop_replayed_messages(&mut request.messages);
+        }
+        let turn_start = if self.state == ActorState::Idle {
+            request
+                .messages
+                .iter()
+                .rposition(|message| {
+                    matches!(
+                        message.role.as_str(),
+                        "assistant" | "assistant tool call" | "tool result" | "tool error"
+                    )
+                })
+                .map_or(0, |index| index + 1)
+        } else {
+            0
+        };
+        prepare_images(&mut request.messages, turn_start, load_image).await?;
+        request
+            .messages
+            .retain(|message| !message.is_empty_assistant());
+        Ok(())
+    }
+
     async fn begin(
         &mut self,
         request: NormalizedTurnRequest,
@@ -826,33 +911,22 @@ impl TodaySessionActor {
         self.ensure_connected(request.preferred_account_id.as_deref())
             .await?;
         let new_task = self.conversation_id.is_none();
-        let fresh = self.fresh_messages(request.messages);
-        let instructions = if was_evicted {
+        let fresh = request.messages;
+        let replay = new_task && !self.history.is_empty();
+        let instructions = if was_evicted || replay {
             truncate_tool_result(&self.instructions, REBUILD_INSTRUCTION_BYTES)
         } else if new_task || instructions_changed {
             self.instructions.clone()
         } else {
             String::new()
         };
-        if was_evicted {
-            let mut full_history: Vec<NormalizedMessage> =
-                self.history.iter().map(|e| e.message.clone()).collect();
+        if replay {
+            self.set_recovery(RecoveryMode::Rebuilt);
+            let mut full_history = self.history.clone();
             full_history.extend(fresh.iter().cloned());
-            self.post_new_task(
-                &instructions,
-                &full_history,
-                request.preferred_account_id.as_deref(),
-            )
-            .await?;
-        } else if new_task {
-            self.post_new_task(
-                &instructions,
-                &fresh,
-                request.preferred_account_id.as_deref(),
-            )
-            .await?;
+            self.post_prompt(&instructions, &full_history, true).await?;
         } else {
-            self.post_prompt(&instructions, &fresh, false).await?;
+            self.post_prompt(&instructions, &fresh, new_task).await?;
         }
         self.extend_history(fresh);
         Ok(())
@@ -885,6 +959,9 @@ impl TodaySessionActor {
                 .awaiting_calls
                 .iter()
                 .all(|call| call.cancelled || call.upstream_id.is_some());
+        let fresh = request.messages;
+        // Native invocation results have no image part. Send new images in a rebuilt task.
+        native &= fresh.iter().all(|message| message.images.is_empty());
         let ws = self.ws.as_ref().filter(|_| native);
 
         let mut outputs: HashMap<_, _> = request
@@ -964,7 +1041,6 @@ impl TodaySessionActor {
         let pending = std::mem::take(&mut self.awaiting_calls);
         self.remove_call_routes(&pending);
         self.progress_deadline = None;
-        let fresh = self.fresh_messages(request.messages);
         self.batch_history
             .extend(tool_history.into_iter().chain(fresh));
 
@@ -1197,15 +1273,6 @@ impl TodaySessionActor {
         }
     }
 
-    async fn post_new_task(
-        &mut self,
-        instructions: &str,
-        messages: &[NormalizedMessage],
-        _preferred: Option<&str>,
-    ) -> Result<(), TodayHttpError> {
-        self.post_prompt(instructions, messages, true).await
-    }
-
     async fn post_prompt(
         &mut self,
         instructions: &str,
@@ -1221,12 +1288,7 @@ impl TodaySessionActor {
                 {
                     build_prompt(instructions, messages, &self.tool_choice, mapper, threshold)
                 } else {
-                    let text = messages
-                        .iter()
-                        .map(|message| message.content.as_str())
-                        .collect::<Vec<_>>()
-                        .join("\n\n");
-                    split_prompt(text, ANTI_HIJACK_PREFIX, "", threshold)
+                    build_followup_prompt(messages, threshold)
                 };
             prompt.bind_device(lease.device_id(), mapper);
             prompt
@@ -1243,11 +1305,13 @@ impl TodaySessionActor {
         } else {
             self.conversation_id.clone()
         };
-        let lease = self.binding.as_ref().expect("connected actor has a lease");
         let account = lease.account_id();
         let device = lease.device_id();
+        let account_revision = self.accounts.account_revision(account)?;
         let receipt = loop {
-            let parts = self.upload_parts(account, device, &prompt).await?;
+            let parts = self
+                .upload_parts(account, account_revision, device, &prompt)
+                .await?;
             let message = SendMessage {
                 client_message_id: client_message_id.clone(),
                 conversation_id: conversation_id.clone(),
@@ -1256,6 +1320,8 @@ impl TodaySessionActor {
             let pin = lease.pin();
             let http = self.http.clone();
             let device_id = device.to_owned();
+            let accounts = self.accounts.clone();
+            let account_id = account.to_owned();
             let attempt = self
                 .accounts
                 .run_with_model_lock(account, &self.model, move |jwt| {
@@ -1263,8 +1329,15 @@ impl TodaySessionActor {
                     let http = http.clone();
                     let device_id = device_id.clone();
                     let message = message.clone();
+                    let accounts = accounts.clone();
+                    let account_id = account_id.clone();
                     async move {
                         let _pin = pin;
+                        if accounts.account_revision(&account_id)? != account_revision {
+                            return Err(actor_error(
+                                "Today account changed during an upstream operation",
+                            ));
+                        }
                         http.send_message(&jwt, &device_id, &message).await
                     }
                 })
@@ -1298,37 +1371,87 @@ impl TodaySessionActor {
     async fn upload_parts(
         &self,
         account: &str,
+        account_revision: u64,
         device: &str,
         prompt: &PromptPayload,
     ) -> Result<Vec<MessagePart>, TodayHttpError> {
-        let mut parts = vec![MessagePart::Text {
-            text: prompt.text.clone(),
-        }];
+        let mut parts = Vec::new();
+        if !prompt.text.is_empty() || (prompt.images.is_empty() && prompt.attachment.is_none()) {
+            parts.push(MessagePart::Text {
+                text: prompt.text.clone(),
+            });
+        }
         if let Some(attachment) = &prompt.attachment {
-            let jwt = self.accounts.jwt(account).await?;
-            let file_ref = match self.http.upload_file(&jwt, device, attachment).await {
-                Ok(file_ref) => file_ref,
-                Err(error) if error.status == Some(StatusCode::UNAUTHORIZED) => {
-                    let new_jwt = self.accounts.refresh_on_unauthorized(account, &jwt).await?;
-                    self.http
-                        .upload_file(&new_jwt, device, attachment)
-                        .await
-                        .inspect_err(|error2| {
-                            if error2.status == Some(StatusCode::UNAUTHORIZED) {
-                                let _ = self.accounts.mark_auth_expired(account, error2);
-                            } else {
-                                let _ = self.accounts.record_request_error(account, error2);
-                            }
-                        })?
-                }
-                Err(error) => {
-                    self.accounts.record_request_error(account, &error)?;
-                    return Err(error);
-                }
-            };
-            parts.push(MessagePart::File { file_ref });
+            let uploaded_file = self.upload_attachment(account, device, attachment).await?;
+            parts.push(MessagePart::File { uploaded_file });
+        }
+        for image in &prompt.images {
+            let uploaded_file = self
+                .upload_image(account, account_revision, device, image)
+                .await?;
+            parts.push(MessagePart::Image { uploaded_file });
         }
         Ok(parts)
+    }
+
+    async fn upload_image(
+        &self,
+        account: &str,
+        account_revision: u64,
+        device: &str,
+        image: &AttachmentPayload,
+    ) -> Result<Value, TodayHttpError> {
+        let Some((manager, hash)) = self.manager.upgrade().zip(image.sha256.as_ref()) else {
+            return self.upload_attachment(account, device, image).await;
+        };
+        let key = (account.to_owned(), hash.clone());
+        let slot = {
+            let mut cache = manager.image_uploads.lock().unwrap();
+            cache.get(&key).cloned().unwrap_or_else(|| {
+                let slot = Arc::new(AsyncMutex::new(None));
+                cache.insert(key, slot.clone());
+                slot
+            })
+        };
+        // A per-image lock lets concurrent sessions share a successful upload.
+        let mut entry = slot.lock().await;
+        if let Some(entry) = entry.as_ref().filter(|entry| {
+            entry.account_revision == account_revision && entry.expires_at > Instant::now()
+        }) {
+            return Ok(entry.uploaded_file.clone());
+        }
+        let uploaded_file = self.upload_attachment(account, device, image).await?;
+        *entry = Some(CachedUpload {
+            uploaded_file: uploaded_file.clone(),
+            expires_at: Instant::now() + IMAGE_UPLOAD_CACHE_TTL,
+            account_revision,
+        });
+        Ok(uploaded_file)
+    }
+
+    async fn upload_attachment(
+        &self,
+        account: &str,
+        device: &str,
+        attachment: &AttachmentPayload,
+    ) -> Result<Value, TodayHttpError> {
+        let jwt = self.accounts.jwt(account).await?;
+        match self.http.upload_file(&jwt, device, attachment).await {
+            Ok(uploaded_file) => Ok(uploaded_file),
+            Err(error) if error.status == Some(StatusCode::UNAUTHORIZED) => {
+                let new_jwt = self.accounts.refresh_on_unauthorized(account, &jwt).await?;
+                self.http
+                    .upload_file(&new_jwt, device, attachment)
+                    .await
+                    .inspect_err(|error| {
+                        record_auth_or_request_error(&self.accounts, account, error)
+                    })
+            }
+            Err(error) => {
+                self.accounts.record_request_error(account, &error)?;
+                Err(error)
+            }
+        }
     }
 
     async fn rebuild(&mut self) -> Result<(), TodayHttpError> {
@@ -1348,13 +1471,12 @@ impl TodaySessionActor {
             self.ensure_connected(preferred.as_deref()).await?;
         }
         let instructions = truncate_tool_result(&self.instructions, REBUILD_INSTRUCTION_BYTES);
-        let mut history: Vec<NormalizedMessage> =
-            self.history.iter().map(|e| e.message.clone()).collect();
+        let mut history = self.history.clone();
         history.extend(self.batch_history.iter().cloned());
         history.push(NormalizedMessage::new(
             "system", "Continue the previous task using the tool results in this context. Avoid repeating completed actions.",
         ));
-        self.post_new_task(&instructions, &history, None).await
+        self.post_prompt(&instructions, &history, true).await
     }
 
     async fn handle_ws(&mut self, event: WsEvent) -> Result<(), TodayHttpError> {
@@ -2082,53 +2204,62 @@ impl TodaySessionActor {
         }
     }
 
-    fn fresh_messages(&self, mut messages: Vec<NormalizedMessage>) -> Vec<NormalizedMessage> {
-        if messages.len() < 2 || self.history.is_empty() {
-            return messages;
-        }
-        let incoming: Vec<([u8; 32], usize)> = messages.iter().map(message_fingerprint).collect();
-        let same = |entry: &HistoryEntry,
-                    (msg, (fp, len)): (&NormalizedMessage, &([u8; 32], usize))| {
-            entry.original_len == *len && entry.message.role == msg.role && entry.fingerprint == *fp
-        };
-        if messages.len() >= self.history.len()
-            && self
-                .history
-                .iter()
-                .zip(messages.iter().zip(&incoming))
-                .all(|(entry, pair)| same(entry, pair))
-        {
-            messages.drain(..self.history.len());
-            return messages;
-        }
-        let overlap = (1..=self.history.len().min(messages.len()))
-            .rev()
-            .find(|&len| {
-                self.history[self.history.len() - len..]
-                    .iter()
-                    .zip(messages.iter().zip(&incoming))
-                    .all(|(entry, pair)| same(entry, pair))
+    fn drop_replayed_messages(&self, messages: &mut Vec<NormalizedMessage>) {
+        let mut past = self.history_fingerprints.iter();
+        // A client can replay a shortened transcript that omits earlier replies.
+        let overlap = messages
+            .iter()
+            .take_while(|message| {
+                if message.is_empty_assistant() {
+                    return true;
+                }
+                let fingerprint = message.fingerprint();
+                past.any(|old| *old == fingerprint)
             })
-            .unwrap_or_default();
+            .count();
         messages.drain(..overlap);
-        messages
     }
 
     fn extend_history(&mut self, messages: Vec<NormalizedMessage>) {
-        self.history
-            .extend(messages.into_iter().map(HistoryEntry::from_message));
+        for mut message in messages {
+            // Keep the original signature after dropping replay text or images.
+            self.history_fingerprints.push(message.fingerprint());
+            if message.content.len() > HISTORY_BYTES / 2 {
+                message.content = truncate_tool_result(&message.content, HISTORY_BYTES / 2);
+                for image in &mut message.images {
+                    image.text_offset = None;
+                }
+            }
+            self.history.push(message);
+        }
         let mut bytes = 0usize;
         let keep = self
             .history
             .iter()
             .rev()
-            .take_while(|entry| {
-                bytes = bytes
-                    .saturating_add(entry.message.content.len() + entry.message.role.len() + 4);
+            .take_while(|message| {
+                bytes = bytes.saturating_add(
+                    message.content.len()
+                        + message.role.len()
+                        + 4
+                        + message.images.len() * std::mem::size_of::<MessageImage>(),
+                );
                 bytes <= HISTORY_BYTES
             })
             .count();
         self.history.drain(..self.history.len() - keep);
+        let mut skip = images_to_skip(&self.history);
+        for message in &mut self.history {
+            if skip == 0 {
+                break;
+            }
+            for image in &mut message.images {
+                if skip > 0 && image.as_loaded().is_some() {
+                    image.omit();
+                    skip -= 1;
+                }
+            }
+        }
     }
 
     fn register_response(&self, response_id: &str, session_key: Option<String>) {
@@ -2377,6 +2508,69 @@ mod tests {
         };
         actor.state = ActorState::Streaming;
         (manager, actor, rx, dir)
+    }
+
+    #[tokio::test]
+    async fn replayed_image_sources_are_dropped_before_loading_in_followups_and_tool_outputs() {
+        use crate::bridge::NormalizedImage;
+
+        let (manager, mut actor, _, _dir) = test_actor();
+        let pixels = axum::body::Bytes::from(vec![0; 3 * 1024 * 1024]);
+        let mut replay = Vec::new();
+        for index in 0..12 {
+            let mut message = NormalizedMessage::new("user", "");
+            // The original source is no longer usable. Use the bytes from its prior load.
+            message.images.push(MessageImage::reference(
+                &format!("file:///expired-{index}.png"),
+                0,
+            ));
+            replay.push(message.clone());
+            prepare_images(std::slice::from_mut(&mut message), 0, async |_, _| {
+                Ok(NormalizedImage {
+                    filename: "image.png".into(),
+                    mime_type: "image/png".into(),
+                    bytes: pixels.clone(),
+                    sha256: String::new(),
+                })
+            })
+            .await
+            .unwrap();
+            actor.extend_history(vec![message]);
+        }
+        assert_eq!(images_to_skip(&actor.history), 0);
+        assert_eq!(
+            actor
+                .history
+                .iter()
+                .filter(|message| message.images[0].as_loaded().is_some())
+                .count(),
+            8,
+        );
+
+        actor.state = ActorState::CompletedIdle;
+        let mut followup = NormalizedTurnRequest {
+            messages: replay.clone(),
+            ..Default::default()
+        };
+        let mut new = NormalizedMessage::new("user", "");
+        new.images.push(MessageImage::reference(
+            "data:image/png;base64,iVBORw0KGgo=",
+            0,
+        ));
+        followup.messages.push(new);
+        actor.prepare_turn_images(&mut followup).await.unwrap();
+        assert_eq!(followup.messages.len(), 1);
+        assert!(followup.messages[0].images[0].as_loaded().is_some());
+
+        actor.state = ActorState::SuspendedWaitingTools;
+        let mut tool_output = NormalizedTurnRequest {
+            messages: replay,
+            tool_outputs: vec![ToolOutputItem::success("call-id", "result")],
+            ..Default::default()
+        };
+        actor.prepare_turn_images(&mut tool_output).await.unwrap();
+        assert!(tool_output.messages.is_empty());
+        manager.shutdown().await;
     }
 
     fn done_update(message_id: &str, text: Option<&str>, reasoning: Option<&str>) -> MessageUpdate {

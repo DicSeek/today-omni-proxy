@@ -1,18 +1,57 @@
+use std::fmt::Write as _;
+
+use axum::body::Bytes;
+
 use super::{
+    media::images_to_skip,
     tool_mapper::ToolMapper,
-    types::{NormalizedMessage, ToolChoiceSpec},
+    types::{NormalizedImage, NormalizedMessage, ToolChoiceSpec},
 };
 
 pub const ANTI_HIJACK_PREFIX: &str = "Use the local Codex workspace tools named codex__* for all file reads and writes, command execution, and patches. Never use cloud built-in tools for these actions.";
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AttachmentKind {
+    File,
+    Image,
+}
+
 #[derive(Clone, PartialEq, Eq)]
 pub struct AttachmentPayload {
     pub filename: String,
-    pub content: String,
+    pub bytes: Bytes,
+    pub mime_type: String,
+    pub kind: AttachmentKind,
+    pub sha256: Option<String>,
+}
+
+impl AttachmentPayload {
+    pub fn context_markdown(text: impl Into<String>) -> Self {
+        Self {
+            filename: "context.md".into(),
+            bytes: Bytes::from(text.into()),
+            mime_type: "text/markdown".into(),
+            kind: AttachmentKind::File,
+            sha256: None,
+        }
+    }
+}
+
+impl From<&NormalizedImage> for AttachmentPayload {
+    fn from(image: &NormalizedImage) -> Self {
+        Self {
+            filename: image.filename.clone(),
+            bytes: image.bytes.clone(),
+            mime_type: image.mime_type.clone(),
+            kind: AttachmentKind::Image,
+            sha256: Some(image.sha256.clone()),
+        }
+    }
 }
 
 pub struct PromptPayload {
     pub text: String,
+    pub images: Vec<AttachmentPayload>,
     pub attachment: Option<AttachmentPayload>,
 }
 
@@ -20,7 +59,7 @@ impl PromptPayload {
     /// Keep routing instructions inline even when the context is an attachment.
     pub fn bind_device(&mut self, device_id: &str, mapper: &ToolMapper) {
         if mapper.tools.is_empty() {
-            if self.text.is_empty() {
+            if self.text.is_empty() && self.images.is_empty() {
                 return;
             }
             let policy = if mapper.allow_cloud_web_search {
@@ -28,7 +67,11 @@ impl PromptPayload {
             } else {
                 "No tools are enabled for this request. Respond without calling tools on any device."
             };
-            self.text = format!("{policy}\n{}", self.text);
+            self.text = if self.text.is_empty() {
+                policy.to_owned()
+            } else {
+                format!("{policy}\n{}", self.text)
+            };
             return;
         }
         let device = serde_json::to_string(device_id).expect("device ID serializes as a string");
@@ -71,11 +114,10 @@ pub fn build_prompt(
         body.push_str("\n\nInstructions:\n");
         body.push_str(instructions);
     }
-    for message in messages {
-        body.push_str("\n\n");
-        body.push_str(&message.role);
-        body.push_str(":\n");
-        body.push_str(&message.content);
+    let images = render_messages(&mut body, messages, true);
+    if instructions.is_empty() && *choice == ToolChoiceSpec::Auto && images_only(messages, &images)
+    {
+        body.clear();
     }
     let last_user = messages
         .iter()
@@ -83,7 +125,76 @@ pub fn build_prompt(
         .find(|message| message.role == "user")
         .map(|message| message.content.as_str())
         .unwrap_or_default();
-    split_prompt(body, &prefix, last_user, attachment_threshold_bytes)
+    let mut prompt = split_prompt(body, &prefix, last_user, attachment_threshold_bytes);
+    prompt.images = images;
+    prompt
+}
+
+pub(crate) fn build_followup_prompt(
+    messages: &[NormalizedMessage],
+    attachment_threshold_bytes: usize,
+) -> PromptPayload {
+    let mut body = String::new();
+    let images = render_messages(&mut body, messages, false);
+    if images_only(messages, &images) {
+        body.clear();
+    }
+    let mut prompt = split_prompt(body, ANTI_HIJACK_PREFIX, "", attachment_threshold_bytes);
+    prompt.images = images;
+    prompt
+}
+
+fn images_only(messages: &[NormalizedMessage], images: &[AttachmentPayload]) -> bool {
+    !images.is_empty()
+        && images.len()
+            == messages
+                .iter()
+                .map(|message| message.images.len())
+                .sum::<usize>()
+        && messages
+            .iter()
+            .all(|message| message.content.trim().is_empty())
+}
+
+fn render_messages(
+    body: &mut String,
+    messages: &[NormalizedMessage],
+    include_roles: bool,
+) -> Vec<AttachmentPayload> {
+    let mut skip = images_to_skip(messages);
+    let mut images = Vec::new();
+    for (index, message) in messages.iter().enumerate() {
+        if include_roles || index > 0 {
+            body.push_str("\n\n");
+        }
+        if include_roles {
+            body.push_str(&message.role);
+            body.push_str(":\n");
+        }
+        let mut start = 0;
+        for image in &message.images {
+            let end = floor_boundary(
+                &message.content,
+                image.text_offset.unwrap_or(message.content.len()),
+            )
+            .max(start);
+            body.push_str(&message.content[start..end]);
+            match image.as_loaded() {
+                Some(_) if skip > 0 => {
+                    skip -= 1;
+                    body.push_str("\n[Earlier image omitted]\n");
+                }
+                Some(image) => {
+                    images.push(image.into());
+                    let _ = write!(body, "\n[Image {}]\n", images.len());
+                }
+                None => body.push_str("\n[Earlier image omitted]\n"),
+            }
+            start = end;
+        }
+        body.push_str(&message.content[start..]);
+    }
+    images
 }
 
 pub fn split_prompt(
@@ -95,6 +206,7 @@ pub fn split_prompt(
     if text.len() <= attachment_threshold_bytes {
         return PromptPayload {
             text,
+            images: Vec::new(),
             attachment: None,
         };
     }
@@ -106,10 +218,8 @@ pub fn split_prompt(
     };
     PromptPayload {
         text: short,
-        attachment: Some(AttachmentPayload {
-            filename: "context.md".into(),
-            content: text,
-        }),
+        images: Vec::new(),
+        attachment: Some(AttachmentPayload::context_markdown(text)),
     }
 }
 

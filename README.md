@@ -80,8 +80,17 @@ today-gw serve --host 127.0.0.1 --port 8787 --data-dir '<数据目录>'
 | `ENABLE_DSML_FALLBACK` / `ENABLE_AUTO_PUMP` | 默认关闭 | 可按需开启；开启 DSML fallback 时，模型回复中的示例代码块可能被误解析为工具调用 |
 | `parallel_tool_calls=false` | 忽略（上游不可控） | 上游协议由云端自主决定是否并行下发工具，网关无法强制关闭并行 |
 | `max_output_tokens` / `stream_options.include_usage` | 忽略（上游不支持） | 上游消息协议未暴露对应透传参数 |
-| 多模态输入（图片 / 音频等） | 不支持 | 当前仅支持文本内容与工具调用/结果 |
+| 原生图片输入 | 已支持 | 两个推理端点均支持用户消息中的单图、多图和纯图输入，需使用 Today 消息协议 `v1` |
+| 音频、视频等内容块 | 不支持 | 返回 HTTP 400 |
 | `POST /v1/responses/compact` | 未实现 | Codex 自定义 provider 默认走本地上下文压缩，当前按需观察暂未实现 |
+
+### 图片输入
+
+- Chat Completions 支持在用户消息的 `content[]` 中传 `image_url` 块。块的 `image_url` 字段可用 `{"url":"…"}` 或字符串，也可使用 `input_image` 块。Responses 接受用户消息 `content[]` 内或顶层 `input[]` 的 `input_image`，兼容 `image_url` 块。
+- 图片来源可为 `data:image/...;base64,...` 或公开的 `http(s)://` URL。网关按文件签名识别 PNG、JPEG、WebP、GIF。远程下载校验所有解析出的地址并使用这些地址连接，拒绝私网、回环、本地域名和带凭据的 URL，禁用代理和重定向。
+- 单张图片最多 20 MiB，单条用户消息和单轮新增图片各最多 10 张，单轮新增图片解码后合计最多 24 MiB，超限或图片无效时在 SSE 开启前返回 HTTP 400。冷启动时，以最后一条 assistant 消息、工具调用或工具结果之后的用户输入作为当前轮。JSON 请求体上限为 32 MiB，内联 Base64 和 JSON 字段均占用此额度。
+- 使用 `TODAY_GW_MSG_API_VERSION=v1`（默认）。`v3` 带图、`system` 或 `developer` 消息带图、仅传 `file_id` 的图片块均返回 HTTP 400。
+- 同会话续聊仅加载和发送本轮新增图片，原生工具回传仅发送工具结果。冷启动或会话重建优先保留当前轮图片，再从新到旧回放历史图片，合计最多 10 张、24 MiB。省略的图片以 `[Earlier image omitted]` 标记原位置。同账号可在 30 分钟内复用已上传的图片，切换账号后重新上传。
 
 ## 接入 Codex
 
@@ -123,7 +132,7 @@ codex -c model_provider=today -c model=deepseek-v4.1-flash
 | `ATTACHMENT_THRESHOLD_BYTES` / `TOOL_RESULT_MAX_BYTES` | `65536` / `122880` | 上游上下文附件阈值和单条工具结果裁剪上限 |
 | `MAX_DEVICES_PER_ACCOUNT` | `3` | 每个账号的设备槽位上限 |
 | `UPSTREAM_RPM` / `UPSTREAM_QPS` | `60` / `2` | 网关进程共享的上游请求速率预算，取两者更严格限制 |
-| `UPSTREAM_TPM` / `UPSTREAM_OUTPUT_TOKEN_RESERVE` | `600000` / `4096` | 进程共享的一分钟滑窗预算。文本、上下文附件和 WebSocket 工具结果按 ASCII 字节数除以 4、非 ASCII 字节数除以 2，分别向上取整后相加。发送消息时，上下文文件引用按每个 4096 计入预算。发送消息或工具结果时再加输出预留 |
+| `UPSTREAM_TPM` / `UPSTREAM_OUTPUT_TOKEN_RESERVE` | `600000` / `4096` | 进程共享的一分钟滑窗预算。文本、上下文附件和 WebSocket 工具结果按 ASCII 字节数除以 4、非 ASCII 字节数除以 2，分别向上取整后相加。发送消息时，上下文文件引用按每个 4096、图片按每张 2048 计入预算。发送消息或工具结果时再加输出预留 |
 | `UPSTREAM_MAX_CONCURRENT` / `UPSTREAM_JITTER_MS` | `4` / `250` | 上游请求全局并发上限与请求抖动范围 |
 | `UPSTREAM_PROXY` | 空 | 所有账号共用的 HTTP CONNECT 代理 URL |
 | `ACCOUNT_PROXIES` | 空 JSON 对象 | 账号标签到 HTTP CONNECT 代理 URL 的 JSON 映射，例如 `{"work":"http://127.0.0.1:8080"}`；匹配的账号 HTTP、WebSocket 与 JWT 刷新共用其出口 |
@@ -140,13 +149,13 @@ codex -c model_provider=today -c model=deepseek-v4.1-flash
 
 空工具请求（包括 `tools: []`、`tool_choice: "none"`）不会向设备写入空目录，因此不会清掉该槽位先前注册的工作区工具；本轮是否允许执行工具由本轮工具映射和提示约束。持久化的 `synced_hash` 仅用于选择槽位；每次新租约或 WebSocket 重连后，非空目录都会在 hello 成功后重新上传，仅在同一连接内复用已确认的同步结果。
 
-`status` 读取持久化的账号和注册设备记录。运行中的会话和设备占用可通过 `/health` 查看。两个推理端点的单个 JSON 请求体上限为 16 MiB。
+`status` 读取持久化的账号和注册设备记录。运行中的会话和设备占用可通过 `/health` 查看。
 
 ## 恢复与故障排查
 
 | 现象 | 含义和检查方法 |
 | --- | --- |
-| `x-today-recovery: rebuilt` | 工具调用挂起期间连接丢失。网关重建了上游会话，并用已有上下文和本轮工具结果继续任务。 |
+| `x-today-recovery: rebuilt` | 网关重建了上游会话，并带上保留的上下文、图片及适用的工具结果继续任务。 |
 | `x-today-recovery: l1_backfill` | 流中断线后，网关重新连接并通过消息历史补齐漏帧。非流式响应可在结束时写入恢复头。SSE 响应头发出后发生的恢复会继续投递 SSE 事件，响应头已固定。 |
 | `401 invalid_api_key` | 核对 Codex 配置的 `env_key`、客户端进程的环境变量和网关密钥。 |
 | `auth_expired` 或账号不可用 | 用原标签重新登录或导入 Cookie，然后查看 `status --refresh-quota`。`accounts.json` 支持跨进程文件锁合并，网关运行时重新导入的账号会自动热加载生效。 |

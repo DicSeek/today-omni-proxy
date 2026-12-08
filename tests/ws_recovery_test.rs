@@ -280,8 +280,8 @@ async fn l2_replays_suspended_context_and_uploads_an_attachment() {
     let audit = mock.audit();
     assert!(audit.uploaded_before_rebuilt);
     assert_eq!(audit.uploads.len(), 1);
-    assert_eq!(audit.uploads[0].0, "context.md");
-    let uploaded = &audit.uploads[0].1;
+    assert_eq!(audit.uploads[0].uploaded_file["filename"], "context.md");
+    let uploaded = std::str::from_utf8(&audit.uploads[0].bytes).unwrap();
     for excerpt in [
         "Keep original instructions",
         "Read the workspace",
@@ -302,7 +302,10 @@ async fn l2_replays_suspended_context_and_uploads_an_attachment() {
             .iter()
             .all(|request| request.payload["target"]["type"] == "new_task")
     );
-    assert!(audit.requests[1].payload["body"]["parts"][1]["fileRef"].is_string());
+    assert_eq!(
+        audit.requests[1].payload["body"]["parts"][1]["uploadedFile"],
+        audit.uploads[0].uploaded_file
+    );
     assert_eq!(audit.ws_opened, 2);
     assert!(audit.results.is_empty());
 }

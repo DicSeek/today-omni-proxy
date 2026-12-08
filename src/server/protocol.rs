@@ -11,13 +11,15 @@ use serde_json::{Value, json};
 
 use crate::{
     bridge::{
-        NormalizedMessage, NormalizedTool, NormalizedTurnRequest, RecoveryMode, ToolCallItem,
-        ToolChoiceSpec, ToolKind, ToolOutputItem,
+        MessageImage, NormalizedMessage, NormalizedTool, NormalizedTurnRequest, RecoveryMode,
+        ToolCallItem, ToolChoiceSpec, ToolKind, ToolOutputItem, history_fingerprint,
+        media::{IMAGES_REQUIRE_V1, ImageError, MAX_IMAGES},
     },
+    config::MsgApiVersion,
     security::redact::redact_text,
     today::{
         http_client::{HttpErrorKind, TodayHttpError},
-        session_actor::{SessionManager, TurnSubscription},
+        session_actor::{SessionManager, ToolIdempotencyKey, TurnDispatchError, TurnSubscription},
     },
 };
 
@@ -199,26 +201,92 @@ pub(super) fn sse(
     response
 }
 
-pub(super) fn text_content(value: &Value) -> Result<String, ApiError> {
-    match value {
-        Value::String(text) => Ok(text.clone()),
-        Value::Null => Ok(String::new()),
-        Value::Array(parts) => {
-            let mut text = String::new();
-            for part in parts {
-                match part["type"].as_str() {
-                    Some("input_text" | "output_text" | "text") | None
-                        if part["text"].is_string() =>
-                    {
-                        text.push_str(part["text"].as_str().unwrap_or_default());
-                    }
-                    _ => return Err(ApiError::invalid("Only text message content is supported")),
-                }
-            }
-            Ok(text)
+pub(super) const UNSUPPORTED_CONTENT: &str = "Only text and image message content is supported";
+
+pub(super) struct MessageContent<'a> {
+    role: &'a str,
+    pub text: String,
+    images: Vec<(&'a str, usize)>,
+}
+
+impl<'a> MessageContent<'a> {
+    pub fn new(role: &'a str, text: String) -> Self {
+        Self {
+            role,
+            text,
+            images: Vec::new(),
         }
+    }
+
+    fn normalize(self) -> NormalizedMessage {
+        let mut message = NormalizedMessage::new(self.role, self.text);
+        message.images = self
+            .images
+            .into_iter()
+            .map(|(source, offset)| MessageImage::reference(source, offset))
+            .collect();
+        message
+    }
+}
+
+pub(super) fn message_content<'a>(
+    role: &'a str,
+    value: &'a Value,
+) -> Result<MessageContent<'a>, ApiError> {
+    match value {
+        Value::String(text) => Ok(MessageContent::new(role, text.clone())),
+        Value::Null => Ok(MessageContent::new(role, String::new())),
+        Value::Array(parts) => message_parts(role, parts),
         _ => Err(ApiError::invalid("Invalid message content")),
     }
+}
+
+pub(super) fn message_parts<'a>(
+    role: &'a str,
+    parts: &'a [Value],
+) -> Result<MessageContent<'a>, ApiError> {
+    let mut content = MessageContent::new(role, String::new());
+    for part in parts {
+        match part["type"].as_str() {
+            Some("input_text" | "output_text" | "text") | None if part["text"].is_string() => {
+                content
+                    .text
+                    .push_str(part["text"].as_str().unwrap_or_default());
+            }
+            Some(kind @ ("image_url" | "input_image")) => {
+                if matches!(role, "system" | "developer") {
+                    return Err(ApiError::invalid(
+                        "System and developer messages cannot contain images",
+                    ));
+                }
+                if role != "user" {
+                    return Err(ApiError::invalid(
+                        "Image content is only supported in user messages",
+                    ));
+                }
+                if content.images.len() == MAX_IMAGES {
+                    return Err(ApiError::invalid(ImageError::TooMany.message()));
+                }
+                let url = &part["image_url"];
+                let source = url
+                    .as_str()
+                    .or_else(|| url["url"].as_str())
+                    .filter(|source| !source.trim().is_empty())
+                    .ok_or_else(|| {
+                        if kind == "input_image" && !part["file_id"].is_null() {
+                            ApiError::invalid(
+                                "Image file_id is not supported. Pass a data: URI or an http(s) URL in image_url",
+                            )
+                        } else {
+                            ApiError::invalid("Image input requires a valid image_url")
+                        }
+                    })?;
+                content.images.push((source, content.text.len()));
+            }
+            _ => return Err(ApiError::invalid(UNSUPPORTED_CONTENT)),
+        }
+    }
+    Ok(content)
 }
 
 pub(super) fn field<'a>(value: &'a Value, key: &str) -> Result<&'a str, ApiError> {
@@ -316,8 +384,8 @@ pub(super) fn history_arguments(arguments: &str) -> Value {
     serde_json::from_str(arguments).unwrap_or_else(|_| Value::from(arguments))
 }
 
-pub(super) enum InputItem {
-    Message(NormalizedMessage),
+pub(super) enum InputItem<M> {
+    Message(M),
     Call(ToolCallItem),
     Output(ToolOutputItem),
 }
@@ -325,78 +393,91 @@ pub(super) enum InputItem {
 pub(super) async fn dispatch(
     sessions: &SessionManager,
     mut request: NormalizedTurnRequest,
-    items: Vec<InputItem>,
+    input: Vec<InputItem<MessageContent<'_>>>,
+    msg_api_version: MsgApiVersion,
 ) -> Result<TurnSubscription, ApiError> {
-    // A full transcript may contain results from already completed batches.
-    let pending = sessions.pending_tool_calls(items.iter().filter_map(|item| match item {
-        InputItem::Output(output) => Some(output.call_id.as_str()),
-        _ => None,
-    }));
-    let latest_start = items
-        .iter()
-        .rposition(|item| !matches!(item, InputItem::Output(_)))
-        .map_or(0, |index| index + 1);
-    let mut rebuild_from_transcript = false;
-    if pending.is_empty() && latest_start < items.len() {
-        let trailing_outputs: Vec<ToolOutputItem> = items[latest_start..]
+    if msg_api_version == MsgApiVersion::V3
+        && input
             .iter()
-            .filter_map(|item| match item {
-                InputItem::Output(output) => Some(output.clone()),
-                _ => None,
-            })
-            .collect();
-        if let Some(replayed) = sessions
-            .lookup_idempotent_tool_outputs(&trailing_outputs, request.session_key.as_deref())
-        {
-            return Ok(replayed);
-        }
-        if latest_start > 0 {
-            rebuild_from_transcript = true;
-        }
+            .any(|item| matches!(item, InputItem::Message(message) if !message.images.is_empty()))
+    {
+        return Err(ApiError::invalid(IMAGES_REQUIRE_V1));
     }
-    let is_current = |index, output: &ToolOutputItem| {
-        if rebuild_from_transcript {
-            false
-        } else if pending.is_empty() {
-            index >= latest_start
+    let items: Vec<_> = input
+        .into_iter()
+        .map(|item| match item {
+            InputItem::Message(message) => InputItem::Message(message.normalize()),
+            InputItem::Call(call) => InputItem::Call(call),
+            InputItem::Output(output) => InputItem::Output(output),
+        })
+        .collect();
+
+    let outputs: Vec<_> = items
+        .iter()
+        .filter_map(|item| match item {
+            InputItem::Output(output) => Some(output),
+            _ => None,
+        })
+        .collect();
+    let pending = sessions.pending_tool_calls(outputs.iter().map(|output| output.call_id.as_str()));
+    // Hash the submitted messages and results before routing drops historical items.
+    let idempotency_key = (!outputs.is_empty()).then(|| {
+        let history = history_fingerprint(items.iter().filter_map(|item| match item {
+            InputItem::Message(message) => Some(message),
+            _ => None,
+        }));
+        ToolIdempotencyKey::new(
+            outputs.iter().copied(),
+            request.session_key.as_deref(),
+            history,
+        )
+    });
+    if pending.is_empty()
+        && let Some(replayed) = idempotency_key
+            .as_ref()
+            .and_then(|key| sessions.lookup_idempotent_tool_outputs(key))
+    {
+        return Ok(replayed);
+    }
+    // A full transcript may contain results from already completed batches.
+    let outputs_only = outputs.len() == items.len();
+    let is_current = |output: &ToolOutputItem| {
+        if pending.is_empty() {
+            outputs_only
         } else {
             pending.contains(output.call_id.as_str())
         }
     };
-    let first_current = if rebuild_from_transcript {
-        None
-    } else {
-        items.iter().enumerate().position(
-            |(index, item)| matches!(item, InputItem::Output(output) if is_current(index, output)),
-        )
-    };
+    let first_current = items
+        .iter()
+        .position(|item| matches!(item, InputItem::Output(output) if is_current(output)));
     let mut call_names = HashMap::new();
-    for (index, item) in items.iter().enumerate() {
+    for (index, item) in items.into_iter().enumerate() {
         match item {
-            InputItem::Output(output) if is_current(index, output) => {
-                request.tool_outputs.push(output.clone())
+            InputItem::Output(output) if is_current(&output) => request.tool_outputs.push(output),
+            InputItem::Message(message) => {
+                // The actor filters replayed images when a transcript includes tool outputs.
+                if first_current.is_none_or(|first| index > first) || !message.images.is_empty() {
+                    request.messages.push(message);
+                }
             }
-            // The actor already has the previous transcript when resuming a tool batch.
-            _ if first_current
-                .is_some_and(|first| index <= first || !matches!(item, InputItem::Message(_))) => {}
-            InputItem::Message(message) => request.messages.push(message.clone()),
+            _ if first_current.is_some() => {}
             InputItem::Call(call) => {
-                call_names.insert(call.call_id.as_str(), call.name.as_str());
                 request.messages.push(NormalizedMessage::new(
                     "assistant tool call",
                     format!("{} ({}):\n{}", call.name, call.call_id, call.arguments),
                 ));
+                call_names.insert(call.call_id, call.name);
             }
             InputItem::Output(output) => {
                 let name = call_names
-                    .get(output.call_id.as_str())
-                    .copied()
+                    .get(&output.call_id)
+                    .map(String::as_str)
                     .unwrap_or("tool");
-                let text = output
-                    .output
-                    .as_str()
-                    .map(str::to_owned)
-                    .unwrap_or_else(|| output.output.to_string());
+                let text = match output.output {
+                    Value::String(text) => text,
+                    value => value.to_string(),
+                };
                 request.messages.push(NormalizedMessage::new(
                     if output.is_error {
                         "tool error"
@@ -408,7 +489,13 @@ pub(super) async fn dispatch(
             }
         }
     }
-    sessions.dispatch_turn(request).await.map_err(Into::into)
+    sessions
+        .dispatch_turn_with_key(request, idempotency_key)
+        .await
+        .map_err(|error| match error {
+            TurnDispatchError::Today(error) => error.into(),
+            TurnDispatchError::InvalidImage(error) => ApiError::invalid(error.message()),
+        })
 }
 
 #[cfg(test)]
@@ -451,5 +538,56 @@ mod tests {
             assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
             assert_eq!(response.headers()[header::RETRY_AFTER], "17");
         }
+    }
+
+    #[tokio::test]
+    async fn turn_bytes_over_24_mib_map_to_invalid_request_before_subscription() {
+        use base64::{Engine, engine::general_purpose::STANDARD};
+
+        use crate::{config::GatewayConfig, security::secret_store::StorageMode};
+
+        let dir = tempfile::tempdir().unwrap();
+        let sessions = SessionManager::open(
+            GatewayConfig {
+                data_dir: dir.path().to_path_buf(),
+                ..GatewayConfig::default()
+            },
+            StorageMode::Plain,
+        )
+        .unwrap();
+        let mut image = vec![0; 12 * 1024 * 1024 + 1];
+        image[..8].copy_from_slice(b"\x89PNG\r\n\x1a\n");
+        let source = format!("data:image/png;base64,{}", STANDARD.encode(image));
+        let image_message = || {
+            let mut message = MessageContent::new("user", String::new());
+            message.images.push((&source, 0));
+            InputItem::Message(message)
+        };
+
+        // This much inline base64 exceeds the HTTP JSON body limit. Exercise dispatch directly.
+        let Err(error) = dispatch(
+            &sessions,
+            NormalizedTurnRequest::default(),
+            vec![
+                InputItem::Message(MessageContent::new("assistant", "Previous turn".into())),
+                image_message(),
+                image_message(),
+            ],
+            MsgApiVersion::V1,
+        )
+        .await
+        else {
+            panic!("oversized turn returned a subscription");
+        };
+        assert_eq!(
+            error.detail(),
+            json!({
+                "message": "Images in one turn may total at most 24 MiB",
+                "type": "invalid_request_error",
+                "code": "invalid_request",
+            }),
+        );
+        assert_eq!(error.into_response().status(), StatusCode::BAD_REQUEST);
+        sessions.shutdown().await;
     }
 }

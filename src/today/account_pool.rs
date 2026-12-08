@@ -1148,6 +1148,10 @@ impl AccountPool {
             })
     }
 
+    pub(super) fn account_revision(&self, account_id: &str) -> Result<u64, TodayHttpError> {
+        self.record(account_id).map(|record| record.revision)
+    }
+
     fn locks(&self, account_id: &str) -> Arc<AccountLocks> {
         let key = {
             let records = self.0.records.lock().unwrap();

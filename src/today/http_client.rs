@@ -8,7 +8,10 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::{
-    bridge::prompt_builder::AttachmentPayload,
+    bridge::{
+        media::MAX_IMAGE_BYTES,
+        prompt_builder::{AttachmentKind, AttachmentPayload},
+    },
     config::{GatewayConfig, MsgApiVersion},
     security::redact::{redact_status_text, redact_text},
 };
@@ -346,12 +349,16 @@ impl DeviceRegistration {
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase", tag = "type")]
 pub enum MessagePart {
-    #[serde(rename = "text")]
-    Text { text: String },
-    #[serde(rename = "file")]
+    Text {
+        text: String,
+    },
     File {
-        #[serde(rename = "fileRef")]
-        file_ref: Value,
+        #[serde(rename = "uploadedFile")]
+        uploaded_file: Value,
+    },
+    Image {
+        #[serde(rename = "uploadedFile")]
+        uploaded_file: Value,
     },
 }
 
@@ -529,23 +536,24 @@ impl TodayHttpClient {
         let operation = "send message";
         let (path, payload) = match self.msg_api_version {
             MsgApiVersion::V1 => {
-                let parts: Vec<Value> = message
+                if !(1..=100).contains(&message.parts.len()) {
+                    return Err(TodayHttpError::new(
+                        HttpErrorKind::InvalidResponse,
+                        "send message v1 requires 1 to 100 parts",
+                    ));
+                }
+                #[derive(Serialize)]
+                struct Part<'a> {
+                    id: String,
+                    #[serde(flatten)]
+                    content: &'a MessagePart,
+                }
+                let parts: Vec<_> = message
                     .parts
                     .iter()
-                    .map(|part| {
-                        let id = Uuid::new_v4().to_string();
-                        match part {
-                            MessagePart::Text { text } => json!({
-                                "id": id,
-                                "type": "text",
-                                "text": text,
-                            }),
-                            MessagePart::File { file_ref } => json!({
-                                "id": id,
-                                "type": "file",
-                                "fileRef": file_ref,
-                            }),
-                        }
+                    .map(|part| Part {
+                        id: Uuid::new_v4().to_string(),
+                        content: part,
                     })
                     .collect();
                 let payload = if let Some(conversation_id) = &message.conversation_id {
@@ -565,14 +573,12 @@ impl TodayHttpClient {
                 (constants::MESSAGES_V1, payload)
             }
             MsgApiVersion::V3 => {
-                if message
-                    .parts
-                    .iter()
-                    .any(|part| matches!(part, MessagePart::File { .. }))
-                {
+                if message.parts.iter().any(|part| {
+                    matches!(part, MessagePart::File { .. } | MessagePart::Image { .. })
+                }) {
                     return Err(TodayHttpError::new(
                         HttpErrorKind::InvalidResponse,
-                        "send message v3 does not support file attachments",
+                        "send message v3 does not support file attachments or images. Use TODAY_GW_MSG_API_VERSION=v1",
                     ));
                 }
                 let text = message
@@ -580,7 +586,7 @@ impl TodayHttpClient {
                     .iter()
                     .filter_map(|part| match part {
                         MessagePart::Text { text } => Some(text.as_str()),
-                        MessagePart::File { .. } => None,
+                        MessagePart::File { .. } | MessagePart::Image { .. } => None,
                     })
                     .collect::<Vec<_>>()
                     .join("\n\n");
@@ -599,6 +605,7 @@ impl TodayHttpClient {
             total.saturating_add(match part {
                 MessagePart::Text { text } => estimate_text_tokens(text),
                 MessagePart::File { .. } => 4096,
+                MessagePart::Image { .. } => 2048,
             })
         });
         self.control
@@ -639,12 +646,21 @@ impl TodayHttpClient {
         device_id: &str,
         file: &AttachmentPayload,
     ) -> Result<Value, TodayHttpError> {
-        let operation = "upload context attachment";
-        self.control
-            .reserve_tokens(estimate_utf8_bytes_tokens(file.content.as_bytes()))?;
-        let part = multipart::Part::bytes(file.content.as_bytes().to_vec())
+        let operation = "upload chat attachment";
+        let length = file.bytes.len();
+        if file.kind == AttachmentKind::Image && length > MAX_IMAGE_BYTES {
+            return Err(TodayHttpError::new(
+                HttpErrorKind::InvalidResponse,
+                "upload chat image exceeds 20 MiB",
+            ));
+        }
+        if file.kind == AttachmentKind::File {
+            self.control
+                .reserve_tokens(estimate_utf8_bytes_tokens(&file.bytes))?;
+        }
+        let part = multipart::Part::stream_with_length(file.bytes.clone(), length as u64)
             .file_name(file.filename.clone())
-            .mime_str("text/markdown")
+            .mime_str(&file.mime_type)
             .map_err(|_| TodayHttpError::invalid(operation))?;
         let response = send(
             self.request(Method::POST, constants::FILES, jwt, Some(device_id))?
@@ -659,11 +675,7 @@ impl TodayHttpClient {
         )
         .await?;
         let value = response_json(response, operation).await?;
-        let data = value.get("data").unwrap_or(&value);
-        data["uploadedFile"]
-            .get("fileRef")
-            .or_else(|| data["file"].get("fileRef"))
-            .filter(|value| !value.is_null())
+        uploaded_file(&value)
             .cloned()
             .ok_or_else(|| TodayHttpError::invalid(operation))
     }
@@ -936,6 +948,16 @@ pub(crate) fn string_from(value: &Value, fields: &[&str]) -> Option<String> {
         .map(str::to_owned)
 }
 
+fn uploaded_file(value: &Value) -> Option<&Value> {
+    ["/file", "/data/file", "/data/uploadedFile", "/uploadedFile"]
+        .iter()
+        .filter_map(|path| value.pointer(path))
+        .find(|file| {
+            let reference = &file["fileRef"];
+            reference["fileId"].is_string() && reference["versionId"].is_string()
+        })
+}
+
 #[cfg(test)]
 mod tests {
     use axum::{Router, http::StatusCode, routing::post};
@@ -1052,8 +1074,12 @@ mod tests {
             v1_bodies: Vec<Value>,
             v3_bodies: Vec<Value>,
             upload_fields: Vec<(String, String)>,
+            upload_metadata: Option<(String, String)>,
         }
 
+        let file = uploaded_fixture("context.md", "text/markdown", "text");
+        let image = uploaded_fixture("image.png", "image/png", "image");
+        let upload_response = json!({"file": file});
         let captured = Arc::new(Mutex::new(Captured::default()));
         let app = Router::new()
             .route(
@@ -1068,7 +1094,10 @@ mod tests {
                             .filter_map(|(k, v)| Some((k.as_str().to_owned(), v.to_str().ok()?.to_owned())))
                             .collect();
                         guard.v1_bodies.push(body);
-                        Json(json!({"conversationId": "conv-1", "runId": "run-1"}))
+                        (
+                            StatusCode::ACCEPTED,
+                            Json(json!({"conversationId": "conv-1", "runId": "run-1"})),
+                        )
                     },
                 ),
             )
@@ -1084,13 +1113,22 @@ mod tests {
             .route(
                 constants::FILES,
                 post(
-                    |State(state): State<Arc<Mutex<Captured>>>, mut multipart: Multipart| async move {
-                        while let Ok(Some(field)) = multipart.next_field().await {
-                            let name = field.name().unwrap_or_default().to_owned();
-                            let value = field.text().await.unwrap_or_default();
-                            state.lock().unwrap().upload_fields.push((name, value));
+                    move |State(state): State<Arc<Mutex<Captured>>>, mut multipart: Multipart| {
+                        let upload_response = upload_response.clone();
+                        async move {
+                            while let Ok(Some(field)) = multipart.next_field().await {
+                                let name = field.name().unwrap_or_default().to_owned();
+                                let metadata = field.file_name().zip(field.content_type())
+                                    .map(|(filename, mime)| (filename.to_owned(), mime.to_owned()));
+                                let value = field.text().await.unwrap_or_default();
+                                let mut state = state.lock().unwrap();
+                                state.upload_fields.push((name, value));
+                                if metadata.is_some() {
+                                    state.upload_metadata = metadata;
+                                }
+                            }
+                            (StatusCode::CREATED, Json(upload_response))
                         }
-                        Json(json!({"file": {"fileRef": "ref-from-file-key"}}))
                     },
                 ),
             )
@@ -1123,6 +1161,16 @@ mod tests {
             )
             .await
             .unwrap();
+        let uploaded = v1_client
+            .upload_file(
+                "jwt-test",
+                "dev-test",
+                &AttachmentPayload::context_markdown("doc"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(uploaded, file);
+
         v1_client
             .send_message(
                 "jwt-test",
@@ -1130,26 +1178,21 @@ mod tests {
                 &SendMessage {
                     client_message_id: "cmid-2".into(),
                     conversation_id: Some("conv-1".into()),
-                    parts: vec![MessagePart::Text {
-                        text: "follow up".into(),
-                    }],
+                    parts: vec![
+                        MessagePart::Text {
+                            text: "follow up".into(),
+                        },
+                        MessagePart::File {
+                            uploaded_file: uploaded,
+                        },
+                        MessagePart::Image {
+                            uploaded_file: image.clone(),
+                        },
+                    ],
                 },
             )
             .await
             .unwrap();
-
-        let uploaded = v1_client
-            .upload_file(
-                "jwt-test",
-                "dev-test",
-                &AttachmentPayload {
-                    filename: "context.md".into(),
-                    content: "doc".into(),
-                },
-            )
-            .await
-            .unwrap();
-        assert_eq!(uploaded, json!("ref-from-file-key"));
 
         config.msg_api_version = MsgApiVersion::V3;
         let v3_client = TodayHttpClient::new(&config).unwrap();
@@ -1204,6 +1247,12 @@ mod tests {
         assert_eq!(second_v1["isMainChat"], json!(false));
         assert_eq!(second_v1["conversationId"], json!("conv-1"));
         assert!(second_v1.get("target").is_none());
+        let parts = second_v1["body"]["parts"].as_array().unwrap();
+        assert_eq!(parts[1]["type"], "file");
+        assert_eq!(parts[1]["uploadedFile"], file);
+        assert_eq!(parts[2]["type"], "image");
+        assert_eq!(parts[2]["uploadedFile"], image);
+        assert!(parts.iter().all(|part| part.get("fileRef").is_none()));
 
         let v3 = &guard.v3_bodies[0];
         assert_eq!(v3["bodyType"], json!("text"));
@@ -1223,41 +1272,74 @@ mod tests {
                 .iter()
                 .any(|(k, v)| k == "purpose" && v == "chat_attachment")
         );
+        assert_eq!(
+            guard.upload_metadata,
+            Some(("context.md".into(), "text/markdown".into()))
+        );
+        assert!(guard.upload_fields.contains(&("file".into(), "doc".into())));
+    }
+
+    fn uploaded_fixture(filename: &str, mime_type: &str, kind: &str) -> Value {
+        json!({
+            "id": "file-id",
+            "url": "https://example.test/attachment",
+            "downloadUrl": "https://example.test/download",
+            "fileRef": {"fileId": "file-id", "versionId": "version-id"},
+            "filename": filename,
+            "mimeType": mime_type,
+            "size": 3,
+            "type": kind,
+            "source": "chat",
+            "storagePath": "attachments/file-id"
+        })
+    }
+
+    #[test]
+    fn upload_response_preserves_the_file_object_in_all_envelopes() {
+        let file = uploaded_fixture("context.md", "text/markdown", "text");
+        for envelope in [
+            json!({"file": file}),
+            json!({"data": {"file": file}}),
+            json!({"data": {"uploadedFile": file}}),
+            json!({"uploadedFile": file}),
+        ] {
+            assert_eq!(uploaded_file(&envelope), Some(&file));
+        }
+        assert!(uploaded_file(&json!({"file": {"fileRef": "file-id"}})).is_none());
     }
 
     #[tokio::test]
-    async fn send_message_v3_rejects_file_attachments() {
+    async fn send_message_v3_rejects_file_and_image_attachments_before_reserving_tpm() {
         let config = GatewayConfig {
             msg_api_version: MsgApiVersion::V3,
             upstream_tpm: 1,
             ..GatewayConfig::default()
         };
         let client = TodayHttpClient::new(&config).unwrap();
-        let err = client
-            .send_message(
-                "jwt-test",
-                "dev-test",
-                &SendMessage {
-                    client_message_id: "cmid-v3-file".into(),
-                    conversation_id: None,
-                    parts: vec![
-                        MessagePart::Text {
-                            text: "hello".into(),
-                        },
-                        MessagePart::File {
-                            file_ref: json!("file-ref-1"),
-                        },
-                    ],
-                },
-            )
-            .await
-            .err()
-            .expect("v3 should reject file attachments");
-        assert_eq!(err.kind, HttpErrorKind::InvalidResponse);
-        assert!(
-            err.to_string()
-                .contains("v3 does not support file attachments")
-        );
+        for part in [
+            MessagePart::File {
+                uploaded_file: uploaded_fixture("context.md", "text/markdown", "text"),
+            },
+            MessagePart::Image {
+                uploaded_file: uploaded_fixture("image.png", "image/png", "image"),
+            },
+        ] {
+            let err = client
+                .send_message(
+                    "jwt-test",
+                    "dev-test",
+                    &SendMessage {
+                        client_message_id: "cmid-v3-attachment".into(),
+                        conversation_id: None,
+                        parts: vec![part],
+                    },
+                )
+                .await
+                .err()
+                .expect("v3 should reject attachments");
+            assert_eq!(err.kind, HttpErrorKind::InvalidResponse);
+            assert!(err.to_string().contains("TODAY_GW_MSG_API_VERSION=v1"));
+        }
     }
 
     #[test]

@@ -14,8 +14,7 @@ use sha2::{Digest, Sha256};
 
 use crate::{
     bridge::{
-        ActorTurnEvent, NormalizedMessage, NormalizedTurnRequest, TokenUsage, ToolCallItem,
-        ToolKind, ToolOutputItem,
+        ActorTurnEvent, NormalizedTurnRequest, TokenUsage, ToolCallItem, ToolKind, ToolOutputItem,
     },
     today::session_actor::TurnSubscription,
 };
@@ -23,8 +22,9 @@ use crate::{
 use super::{
     GatewayState,
     protocol::{
-        ApiError, InputItem, dispatch, field, history_arguments, normalize_tools, session_key, sse,
-        text_content, tool_choice, with_recovery,
+        ApiError, InputItem, MessageContent, UNSUPPORTED_CONTENT, dispatch, field,
+        history_arguments, message_content, message_parts, normalize_tools, session_key, sse,
+        tool_choice, with_recovery,
     },
 };
 
@@ -51,7 +51,7 @@ pub(super) async fn handle(
     let tools = normalize_tools(body.tools.as_deref().unwrap_or(&[]), false)?;
     let tool_choice_specified = !body.tool_choice.is_null();
     let tool_choice = tool_choice(&body.tool_choice, &tools, false)?;
-    let items = input_items(body.input)?;
+    let items = input_items(&body.input)?;
     if items.is_empty() && body.previous_response_id.is_none() {
         return Err(ApiError::invalid("Responses input is required"));
     }
@@ -68,7 +68,13 @@ pub(super) async fn handle(
         instructions_specified,
         ..Default::default()
     };
-    let mut turn = dispatch(&state.sessions, request, items).await?;
+    let mut turn = dispatch(
+        &state.sessions,
+        request,
+        items,
+        state.config.msg_api_version,
+    )
+    .await?;
     let projection = Projection::new(&turn);
     if body.stream {
         let mode = turn.recovery.borrow().mode;
@@ -101,10 +107,11 @@ pub(super) async fn handle(
     }
 }
 
-fn input_items(input: Value) -> Result<Vec<InputItem>, ApiError> {
+fn input_items(input: &Value) -> Result<Vec<InputItem<MessageContent<'_>>>, ApiError> {
     match input {
-        Value::String(text) => Ok(vec![InputItem::Message(NormalizedMessage::new(
-            "user", text,
+        Value::String(text) => Ok(vec![InputItem::Message(MessageContent::new(
+            "user",
+            text.clone(),
         ))]),
         Value::Null => Ok(Vec::new()),
         Value::Array(items) => {
@@ -113,14 +120,17 @@ fn input_items(input: Value) -> Result<Vec<InputItem>, ApiError> {
                 let kind = item["type"].as_str().unwrap_or("message");
                 match kind {
                     "message" => {
-                        let role = field(&item, "role")?;
+                        let role = field(item, "role")?;
                         if !matches!(role, "user" | "assistant" | "system" | "developer") {
                             return Err(ApiError::invalid("Unsupported Responses message role"));
                         }
-                        parsed.push(InputItem::Message(NormalizedMessage::new(
-                            role,
-                            text_content(&item["content"])?,
-                        )));
+                        parsed.push(InputItem::Message(message_content(role, &item["content"])?));
+                    }
+                    "input_image" | "image_url" | "input_text" | "output_text" | "text" => {
+                        parsed.push(InputItem::Message(message_parts(
+                            "user",
+                            std::slice::from_ref(item),
+                        )?));
                     }
                     "function_call" | "custom_tool_call" => {
                         let custom = kind == "custom_tool_call";
@@ -131,8 +141,8 @@ fn input_items(input: Value) -> Result<Vec<InputItem>, ApiError> {
                         }
                         .ok_or_else(|| ApiError::invalid("Invalid historical tool call input"))?;
                         parsed.push(InputItem::Call(ToolCallItem {
-                            call_id: field(&item, "call_id")?.into(),
-                            name: field(&item, "name")?.into(),
+                            call_id: field(item, "call_id")?.into(),
+                            name: field(item, "name")?.into(),
                             kind: if custom {
                                 ToolKind::Custom
                             } else {
@@ -146,13 +156,13 @@ fn input_items(input: Value) -> Result<Vec<InputItem>, ApiError> {
                             .get("output")
                             .ok_or_else(|| ApiError::invalid("Tool output is required"))?;
                         parsed.push(InputItem::Output(ToolOutputItem {
-                            call_id: field(&item, "call_id")?.into(),
+                            call_id: field(item, "call_id")?.into(),
                             output: output.clone(),
                             is_error: item["is_error"].as_bool().unwrap_or_default(),
                         }));
                     }
                     "reasoning" => {}
-                    _ => return Err(ApiError::invalid("Unsupported Responses input item")),
+                    _ => return Err(ApiError::invalid(UNSUPPORTED_CONTENT)),
                 }
             }
             Ok(parsed)

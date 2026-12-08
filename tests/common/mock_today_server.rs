@@ -6,6 +6,7 @@ use std::{
 
 use axum::{
     Json, Router,
+    body::Bytes,
     extract::{
         DefaultBodyLimit, Multipart, Path, Query, State, WebSocketUpgrade,
         ws::{Message, WebSocket},
@@ -25,6 +26,9 @@ use today_codex_gateway::{
     },
 };
 use tokio::{net::TcpListener, sync::mpsc, task::JoinHandle};
+use uuid::Uuid;
+
+const MAX_FILE_BYTES: usize = 20 * 1024 * 1024;
 
 pub const PATCH: &str =
     "*** Begin Patch\n*** Update File: example.txt\n@@\n-old\n+新\n*** End Patch\n";
@@ -69,13 +73,20 @@ pub struct MessageAudit {
     pub observed_model: Option<String>,
 }
 
+#[derive(Clone)]
+pub struct UploadAudit {
+    pub account_id: String,
+    pub uploaded_file: Value,
+    pub bytes: Bytes,
+}
+
 #[derive(Clone, Default)]
 pub struct Audit {
     pub exchanges: HashMap<String, usize>,
     pub registrations: Vec<Value>,
     pub model_log: Vec<String>,
     pub tool_catalogs: HashMap<String, Vec<Value>>,
-    pub uploads: Vec<(String, String)>,
+    pub uploads: Vec<UploadAudit>,
     pub requests: Vec<MessageAudit>,
     pub envelopes_rejected_413: usize,
     pub history_reads: usize,
@@ -193,7 +204,7 @@ impl MockToday {
             .route("/v1/pricing/model-option", put(model))
             .route("/v1/pricing/status", get(pricing))
             .route("/v1/pricing/resets", get(resets))
-            .layer(DefaultBodyLimit::max(4 * 1024 * 1024))
+            .layer(DefaultBodyLimit::max(MAX_FILE_BYTES + 4096))
             .with_state(state.clone());
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
@@ -462,18 +473,69 @@ async fn resets() -> Json<Value> {
     Json(json!({"resets": ["2030-01-01T00:00:00Z"]}))
 }
 
-async fn upload(State(state): State<MockState>, mut multipart: Multipart) -> Response {
+async fn upload(
+    State(state): State<MockState>,
+    headers: HeaderMap,
+    mut multipart: Multipart,
+) -> Response {
+    let mut source = None;
+    let mut purpose = None;
+    let mut file = None;
     while let Ok(Some(field)) = multipart.next_field().await {
-        if field.name() == Some("file") {
-            let name = field.file_name().unwrap_or_default().to_owned();
-            let content = field.text().await.unwrap();
-            let mut data = state.data.lock().unwrap();
-            let id = data.next("file");
-            data.audit.uploads.push((name, content));
-            return Json(json!({"uploadedFile": {"fileRef": id}})).into_response();
+        match field.name() {
+            Some("source") => source = field.text().await.ok(),
+            Some("purpose") => purpose = field.text().await.ok(),
+            Some("file") => {
+                let filename = field.file_name().unwrap_or_default().to_owned();
+                let mime = field.content_type().unwrap_or_default().to_owned();
+                file = field
+                    .bytes()
+                    .await
+                    .ok()
+                    .map(|bytes| (filename, mime, bytes));
+            }
+            _ => return StatusCode::BAD_REQUEST.into_response(),
         }
     }
-    StatusCode::BAD_REQUEST.into_response()
+    let Some((filename, mime, bytes)) = file else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    let account = account(&headers);
+    if source.as_deref() != Some("chat")
+        || purpose.as_deref() != Some("chat_attachment")
+        || account.is_empty()
+        || filename.is_empty()
+        || mime.is_empty()
+        || bytes.len() > MAX_FILE_BYTES
+    {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    let mut data = state.data.lock().unwrap();
+    let id = data.next("file");
+    let path = format!("uploads/{id}/{filename}");
+    let mut uploaded_file = json!({
+        "id": id,
+        "url": format!("https://mock-today.test/{path}"),
+        "downloadUrl": format!("https://mock-today.test/download/{id}"),
+        "fileRef": {"fileId": id, "versionId": "v1"},
+        "filename": filename,
+        "mimeType": mime,
+        "size": bytes.len(),
+        "type": if mime.starts_with("image/") { "image" } else { "text" },
+        "source": "chat",
+        "path": path,
+        "storagePath": path,
+    });
+    if mime.starts_with("image/") {
+        uploaded_file["width"] = json!(1);
+        uploaded_file["height"] = json!(1);
+    }
+    data.audit.uploads.push(UploadAudit {
+        account_id: account.into(),
+        uploaded_file: uploaded_file.clone(),
+        bytes,
+    });
+    (StatusCode::CREATED, Json(json!({"file": uploaded_file}))).into_response()
 }
 
 async fn history(
@@ -524,6 +586,9 @@ async fn post_message(
         .unwrap_or_default();
     {
         let mut data = state.data.lock().unwrap();
+        if version == 1 && !valid_v1_parts(&payload["body"]["parts"], &account, &data.audit) {
+            return StatusCode::BAD_REQUEST.into_response();
+        }
         if state
             .faults
             .max_message_bytes
@@ -658,7 +723,35 @@ async fn post_message(
         _ => finish(&data, &device, &run, "Done."),
     }
     data.runs.insert(device, run);
-    Json(json!({"conversationId": conversation_id, "runId": run_id})).into_response()
+    (
+        StatusCode::ACCEPTED,
+        Json(json!({"conversationId": conversation_id, "runId": run_id})),
+    )
+        .into_response()
+}
+
+fn valid_v1_parts(parts: &Value, account: &str, audit: &Audit) -> bool {
+    parts.as_array().is_some_and(|parts| {
+        (1..=100).contains(&parts.len())
+            && parts.iter().all(|part| {
+                let valid_id = part["id"]
+                    .as_str()
+                    .is_some_and(|id| Uuid::parse_str(id).is_ok());
+                valid_id
+                    && match part["type"].as_str() {
+                        Some("text") => part["text"].is_string(),
+                        Some(kind @ ("file" | "image")) => {
+                            let file = &part["uploadedFile"];
+                            part.get("fileRef").is_none()
+                                && ((kind == "image") == (file["type"] == "image"))
+                                && audit.uploads.iter().any(|upload| {
+                                    upload.account_id == account && &upload.uploaded_file == file
+                                })
+                        }
+                        _ => false,
+                    }
+            })
+    })
 }
 
 fn finish(data: &ServerData, device: &str, run: &Run, text: &str) {

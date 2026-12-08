@@ -66,7 +66,7 @@ pub fn build_router(state: GatewayState) -> Router {
         .route("/models", get(models))
         .route("/responses", post(responses_adapter::handle))
         .route("/chat/completions", post(chat_adapter::handle))
-        .layer(DefaultBodyLimit::max(16 * 1024 * 1024))
+        .layer(DefaultBodyLimit::max(32 * 1024 * 1024))
         .fallback(|| async {
             ApiError::new(
                 StatusCode::NOT_FOUND,

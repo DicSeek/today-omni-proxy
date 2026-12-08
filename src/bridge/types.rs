@@ -1,5 +1,7 @@
+use axum::body::Bytes;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -22,6 +24,8 @@ pub struct NormalizedTurnRequest {
 pub struct NormalizedMessage {
     pub role: String,
     pub content: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<MessageImage>,
 }
 
 impl NormalizedMessage {
@@ -29,7 +33,209 @@ impl NormalizedMessage {
         Self {
             role: role.into(),
             content: content.into(),
+            images: Vec::new(),
         }
+    }
+
+    pub(crate) fn is_empty_assistant(&self) -> bool {
+        self.role == "assistant" && self.content.is_empty() && self.images.is_empty()
+    }
+
+    pub(crate) fn fingerprint(&self) -> [u8; 32] {
+        let mut hasher = Sha256::new();
+        hash_field(&mut hasher, &self.role);
+        hash_field(&mut hasher, &self.content);
+        hasher.update(self.images.len().to_le_bytes());
+        for image in &self.images {
+            hasher.update(image.fingerprint());
+            hasher.update(
+                image
+                    .text_offset
+                    .unwrap_or(self.content.len())
+                    .to_le_bytes(),
+            );
+        }
+        hasher.finalize().into()
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct MessageImage {
+    /// Byte offset in the message text. Images without an offset follow the text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text_offset: Option<usize>,
+    #[serde(flatten)]
+    pub(crate) data: ImageData,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub(crate) enum ImageData {
+    Reference {
+        source: String,
+        fingerprint: [u8; 32],
+    },
+    Omitted {
+        fingerprint: [u8; 32],
+    },
+    // Preserve the serialized shape of an already decoded image.
+    #[serde(untagged)]
+    Loaded {
+        #[serde(flatten)]
+        image: NormalizedImage,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source_fingerprint: Option<[u8; 32]>,
+    },
+}
+
+impl MessageImage {
+    pub fn loaded(image: NormalizedImage, text_offset: Option<usize>) -> Self {
+        Self {
+            text_offset,
+            data: ImageData::Loaded {
+                image,
+                source_fingerprint: None,
+            },
+        }
+    }
+
+    pub(crate) fn reference(source: &str, text_offset: usize) -> Self {
+        Self {
+            text_offset: Some(text_offset),
+            data: ImageData::Reference {
+                source: source.to_owned(),
+                fingerprint: Sha256::digest(source.as_bytes()).into(),
+            },
+        }
+    }
+
+    pub(crate) fn as_loaded(&self) -> Option<&NormalizedImage> {
+        match &self.data {
+            ImageData::Loaded { image, .. } => Some(image),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn omit(&mut self) {
+        self.data = ImageData::Omitted {
+            fingerprint: self.fingerprint(),
+        };
+    }
+
+    fn fingerprint(&self) -> [u8; 32] {
+        match &self.data {
+            ImageData::Reference { fingerprint, .. }
+            | ImageData::Omitted { fingerprint }
+            | ImageData::Loaded {
+                source_fingerprint: Some(fingerprint),
+                ..
+            } => *fingerprint,
+            ImageData::Loaded { image, .. } => {
+                let mut hasher = Sha256::new();
+                hash_field(&mut hasher, &image.sha256);
+                hash_field(&mut hasher, &image.mime_type);
+                hasher.finalize().into()
+            }
+        }
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct NormalizedImage {
+    pub filename: String,
+    pub mime_type: String,
+    #[serde(with = "image_bytes")]
+    pub bytes: Bytes,
+    pub sha256: String,
+}
+
+pub(crate) fn history_fingerprint<'a>(
+    messages: impl IntoIterator<Item = &'a NormalizedMessage>,
+) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    for message in messages {
+        hasher.update(message.fingerprint());
+    }
+    hasher.finalize().into()
+}
+
+fn hash_field(hasher: &mut Sha256, field: &str) {
+    hasher.update(field.len().to_le_bytes());
+    hasher.update(field.as_bytes());
+}
+
+mod image_bytes {
+    use super::*;
+
+    pub fn serialize<S: serde::Serializer>(
+        bytes: &Bytes,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        serializer.serialize_bytes(bytes)
+    }
+
+    pub fn deserialize<'de, D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Bytes, D::Error> {
+        Vec::<u8>::deserialize(deserializer).map(Bytes::from)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn history_signature_includes_ordered_image_digests_and_mime_types() {
+        let image = |sha256: &str| NormalizedImage {
+            filename: "image.png".into(),
+            mime_type: "image/png".into(),
+            bytes: Bytes::new(),
+            sha256: sha256.into(),
+        };
+        let mut original = NormalizedMessage::new("user", "Same caption");
+        original.images = vec![
+            MessageImage::loaded(image("first-digest"), None),
+            MessageImage::loaded(image("second-digest"), None),
+        ];
+        let signature = history_fingerprint([&original]);
+
+        let mut changed = original.clone();
+        changed.images.swap(0, 1);
+        assert_ne!(signature, history_fingerprint([&changed]));
+        changed.images[0] = MessageImage::loaded(image("third-digest"), None);
+        assert_ne!(signature, history_fingerprint([&changed]));
+        changed = original.clone();
+        let mut first = image("first-digest");
+        first.mime_type = "image/webp".into();
+        changed.images[0] = MessageImage::loaded(first, None);
+        assert_ne!(signature, history_fingerprint([&changed]));
+        let mut first = image("first-digest");
+        first.filename = "renamed.png".into();
+        changed.images[0] = MessageImage::loaded(first, None);
+        assert_eq!(signature, history_fingerprint([&changed]));
+    }
+
+    #[test]
+    fn decoded_image_deserializes_from_the_existing_wire_shape() {
+        let value = serde_json::json!({
+            "role": "user",
+            "content": "Caption",
+            "images": [{
+                "filename": "image.png",
+                "mime_type": "image/png",
+                "bytes": [137, 80],
+                "sha256": "digest",
+                "text_offset": 3,
+            }],
+        });
+        let message: NormalizedMessage = serde_json::from_value(value.clone()).unwrap();
+        assert_eq!(message.images[0].text_offset, Some(3));
+        assert_eq!(
+            message.images[0].as_loaded().unwrap().bytes.as_ref(),
+            [137, 80]
+        );
+        assert_eq!(serde_json::to_value(message).unwrap(), value);
     }
 }
 
