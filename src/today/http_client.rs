@@ -1,6 +1,6 @@
 use std::{fmt, sync::Arc, time::Duration};
 
-use super::request_control::RequestControl;
+use super::request_control::{RequestControl, estimate_text_tokens, estimate_utf8_bytes_tokens};
 use axum::http::StatusCode;
 use reqwest::{Client, Method, RequestBuilder, Response, Url, multipart};
 use serde::{Deserialize, Serialize};
@@ -527,14 +527,6 @@ impl TodayHttpClient {
         message: &SendMessage,
     ) -> Result<MessageReceipt, TodayHttpError> {
         let operation = "send message";
-        let input_bytes = message.parts.iter().fold(0u64, |total, part| {
-            total.saturating_add(match part {
-                MessagePart::Text { text } => text.len() as u64,
-                MessagePart::File { .. } => 4096,
-            })
-        });
-        self.control
-            .reserve_tokens(input_bytes.saturating_add(self.output_token_reserve))?;
         let (path, payload) = match self.msg_api_version {
             MsgApiVersion::V1 => {
                 let parts: Vec<Value> = message
@@ -603,6 +595,14 @@ impl TodayHttpClient {
                 (constants::MESSAGES_V3, payload)
             }
         };
+        let input_estimate = message.parts.iter().fold(0u64, |total, part| {
+            total.saturating_add(match part {
+                MessagePart::Text { text } => estimate_text_tokens(text),
+                MessagePart::File { .. } => 4096,
+            })
+        });
+        self.control
+            .reserve_tokens(input_estimate.saturating_add(self.output_token_reserve))?;
         let response = send(
             self.request(Method::POST, path, jwt, Some(device_id))?
                 .json(&payload),
@@ -640,7 +640,8 @@ impl TodayHttpClient {
         file: &AttachmentPayload,
     ) -> Result<Value, TodayHttpError> {
         let operation = "upload context attachment";
-        self.control.reserve_tokens(file.content.len() as u64)?;
+        self.control
+            .reserve_tokens(estimate_utf8_bytes_tokens(file.content.as_bytes()))?;
         let part = multipart::Part::bytes(file.content.as_bytes().to_vec())
             .file_name(file.filename.clone())
             .mime_str("text/markdown")
@@ -1228,6 +1229,7 @@ mod tests {
     async fn send_message_v3_rejects_file_attachments() {
         let config = GatewayConfig {
             msg_api_version: MsgApiVersion::V3,
+            upstream_tpm: 1,
             ..GatewayConfig::default()
         };
         let client = TodayHttpClient::new(&config).unwrap();

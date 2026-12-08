@@ -123,7 +123,7 @@ codex -c model_provider=today -c model=deepseek-v4.1-flash
 | `ATTACHMENT_THRESHOLD_BYTES` / `TOOL_RESULT_MAX_BYTES` | `65536` / `122880` | 上游上下文附件阈值和单条工具结果裁剪上限 |
 | `MAX_DEVICES_PER_ACCOUNT` | `3` | 每个账号的设备槽位上限 |
 | `UPSTREAM_RPM` / `UPSTREAM_QPS` | `60` / `2` | 网关进程共享的上游请求速率预算，取两者更严格限制 |
-| `UPSTREAM_TPM` / `UPSTREAM_OUTPUT_TOKEN_RESERVE` | `120000` / `4096` | 进程共享的保守 token 预算；按输入 UTF-8 字节数加每次输出预留估算，并非模型 tokenizer 的精确 token 数 |
+| `UPSTREAM_TPM` / `UPSTREAM_OUTPUT_TOKEN_RESERVE` | `600000` / `4096` | 进程共享的一分钟滑窗预算。文本、上下文附件和 WebSocket 工具结果按 ASCII 字节数除以 4、非 ASCII 字节数除以 2，分别向上取整后相加。发送消息时，上下文文件引用按每个 4096 计入预算。发送消息或工具结果时再加输出预留 |
 | `UPSTREAM_MAX_CONCURRENT` / `UPSTREAM_JITTER_MS` | `4` / `250` | 上游请求全局并发上限与请求抖动范围 |
 | `UPSTREAM_PROXY` | 空 | 所有账号共用的 HTTP CONNECT 代理 URL |
 | `ACCOUNT_PROXIES` | 空 JSON 对象 | 账号标签到 HTTP CONNECT 代理 URL 的 JSON 映射，例如 `{"work":"http://127.0.0.1:8080"}`；匹配的账号 HTTP、WebSocket 与 JWT 刷新共用其出口 |

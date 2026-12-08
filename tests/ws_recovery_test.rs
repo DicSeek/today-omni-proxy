@@ -3,6 +3,7 @@ mod common;
 use std::time::Duration;
 
 use common::mock_today_server::{Faults, MockToday, PATCH, Scenario};
+use reqwest::StatusCode;
 use serde_json::{Value, json};
 use today_codex_gateway::{
     bridge::{
@@ -11,7 +12,10 @@ use today_codex_gateway::{
     },
     config::ResultDataMode,
     diagnostics::probe_tools::run_probe_tools,
-    today::session_actor::TurnSubscription,
+    today::{
+        http_client::{MessagePart, SendMessage, TodayHttpClient},
+        session_actor::TurnSubscription,
+    },
 };
 
 #[tokio::test]
@@ -106,6 +110,113 @@ async fn non_first_parallel_tools_keep_websocket_alive_for_five_rounds() {
             .ends_with("Next question")
     );
     assert_eq!(audit.tool_catalogs[&audit.requests[0].device_id].len(), 1);
+}
+
+#[tokio::test]
+async fn parallel_tool_results_over_tpm_send_nothing_and_can_retry() {
+    check_parallel_tool_result_budget(true).await;
+}
+
+#[tokio::test]
+async fn parallel_tool_results_exactly_fill_tpm_once() {
+    check_parallel_tool_result_budget(false).await;
+}
+
+async fn check_parallel_tool_result_budget(reject_oversized: bool) {
+    let (mock, dir) = setup(Scenario::ToolLoop).await;
+    let mut config = mock.config(dir.path());
+    config.upstream_tpm = 512;
+    config.upstream_output_token_reserve = 1;
+    config.result_data_mode = ResultDataMode::String;
+    let manager = mock.manager(&config);
+    MockToday::add_account(&manager, "tools", 3_600);
+    let mut turn = manager.dispatch_turn(request()).await.unwrap();
+    let calls = loop {
+        match event(&mut turn).await {
+            ActorTurnEvent::ToolCalls(calls) => break calls,
+            ActorTurnEvent::ReasoningDelta(_) | ActorTurnEvent::TextDelta(_) => {}
+            _ => panic!("expected a parallel tool batch"),
+        }
+    };
+    assert_eq!(calls.len(), 2);
+    let audit = mock.audit();
+    let invocation_ids = &audit.acknowledgements;
+    assert_eq!(invocation_ids.len(), calls.len());
+    let request = &audit.requests[0];
+    let prompt = request.payload["body"]["parts"][0]["text"]
+        .as_str()
+        .unwrap();
+    assert!(prompt.is_ascii());
+    let reserve = config.upstream_output_token_reserve;
+    let remaining = config.upstream_tpm - (prompt.len() as u64).div_ceil(4) - reserve;
+    let first = remaining / 2;
+    let make_batch = |extra| {
+        let mut batch = outputs(&calls, Value::Null);
+        for ((output, id), budget) in batch
+            .tool_outputs
+            .iter_mut()
+            .zip(invocation_ids)
+            .zip([first, remaining - first + extra])
+        {
+            let envelope_size = json!({
+                "type": "invocation.result", "invocationId": id, "success": true, "data": ""
+            })
+            .to_string()
+            .len() as u64;
+            // ASCII output pads the serialized frame to its exact token budget.
+            let padding = (budget - reserve) * 4 - envelope_size;
+            output.output = json!("x".repeat(padding as usize));
+        }
+        batch
+    };
+
+    if reject_oversized {
+        let error = manager
+            .dispatch_turn(make_batch(1))
+            .await
+            .err()
+            .expect("the batch exceeds the remaining budget by one token");
+        assert_eq!(error.status, Some(StatusCode::TOO_MANY_REQUESTS));
+        assert!(error.to_string().contains("local upstream TPM"));
+        let heartbeats = mock.audit().heartbeats;
+        wait_until(|| mock.audit().heartbeats > heartbeats).await;
+        assert!(mock.audit().results.is_empty());
+    }
+
+    // A batch equal to the entire remaining budget also proves that a rejection
+    // left the call routes and allowance available for a retry.
+    let mut resumed = manager.dispatch_turn(make_batch(0)).await.unwrap();
+    assert_eq!(extract_calls(event(&mut resumed).await).len(), 1);
+    let after = mock.audit();
+    assert_eq!(after.ws_opened, 1);
+    assert_eq!(after.results.len(), 2);
+    for (frame, id) in after.results.iter().zip(invocation_ids) {
+        assert_eq!(frame["invocationId"], *id);
+        assert_eq!(frame["success"], true);
+    }
+
+    // An empty text part costs precisely the one-token output reserve.
+    let jwt = manager.accounts().jwt("tools").await.unwrap();
+    let error = TodayHttpClient::new(&config)
+        .unwrap()
+        .send_message(
+            &jwt,
+            &request.device_id,
+            &SendMessage {
+                client_message_id: "tpm-check".into(),
+                conversation_id: None,
+                parts: vec![MessagePart::Text {
+                    text: String::new(),
+                }],
+            },
+        )
+        .await
+        .err()
+        .expect("even one extra token would exceed the budget");
+    assert_eq!(error.status, Some(StatusCode::TOO_MANY_REQUESTS));
+    assert!(error.to_string().contains("local upstream TPM"));
+    assert_eq!(mock.audit().requests.len(), 1);
+    manager.shutdown().await;
 }
 
 #[tokio::test]

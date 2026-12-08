@@ -104,11 +104,20 @@ impl From<JsonRejection> for ApiError {
 impl From<TodayHttpError> for ApiError {
     fn from(error: TodayHttpError) -> Self {
         if error.status == Some(StatusCode::TOO_MANY_REQUESTS) {
+            let message = if error.kind == HttpErrorKind::Unavailable
+                && error
+                    .to_string()
+                    .starts_with("local upstream TPM budget exhausted")
+            {
+                "Local gateway TPM limit reached (adjust TODAY_UPSTREAM_TPM to increase)"
+            } else {
+                "Today quota or rate limit reached"
+            };
             return Self::new(
                 StatusCode::TOO_MANY_REQUESTS,
                 "rate_limit_error",
                 "rate_limit_exceeded",
-                "Today quota or rate limit reached",
+                message,
             )
             .with_retry_after(error.retry_after);
         }
@@ -400,4 +409,47 @@ pub(super) async fn dispatch(
         }
     }
     sessions.dispatch_turn(request).await.map_err(Into::into)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rate_limit_errors_distinguish_local_tpm_from_upstream_429() {
+        for (kind, source_message, message) in [
+            (
+                HttpErrorKind::Unavailable,
+                "local upstream TPM budget exhausted (conservative estimate)",
+                "Local gateway TPM limit reached (adjust TODAY_UPSTREAM_TPM to increase)",
+            ),
+            (
+                HttpErrorKind::HttpStatus,
+                "send message v1 returned HTTP 429",
+                "Today quota or rate limit reached",
+            ),
+            (
+                HttpErrorKind::Unavailable,
+                "OTP send cooldown is active",
+                "Today quota or rate limit reached",
+            ),
+        ] {
+            let mut error = TodayHttpError::new(kind, source_message);
+            error.status = Some(StatusCode::TOO_MANY_REQUESTS);
+            error.retry_after = Some(Duration::from_secs(17));
+
+            let api_error = ApiError::from(error);
+            assert_eq!(
+                api_error.detail(),
+                json!({
+                    "message": message,
+                    "type": "rate_limit_error",
+                    "code": "rate_limit_exceeded",
+                }),
+            );
+            let response = api_error.into_response();
+            assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+            assert_eq!(response.headers()[header::RETRY_AFTER], "17");
+        }
+    }
 }

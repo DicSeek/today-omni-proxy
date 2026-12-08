@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use futures_util::{SinkExt, StreamExt};
+use futures_util::{Sink, SinkExt, StreamExt};
 use reqwest::Url;
 use serde_json::{Value, json};
 use tokio::{
@@ -8,11 +8,11 @@ use tokio::{
     net::TcpStream,
     sync::{mpsc, oneshot},
     task::JoinHandle,
-    time::Instant,
+    time::{Instant, Interval},
 };
 use tokio_tungstenite::{
     client_async_tls_with_config, connect_async,
-    tungstenite::{Message, client::IntoClientRequest},
+    tungstenite::{Error as WsError, Message, client::IntoClientRequest},
 };
 
 use crate::{
@@ -24,6 +24,7 @@ use crate::{
 use super::{
     constants,
     http_client::{HttpErrorKind, TodayHttpClient, TodayHttpError, WsTicket, string_from},
+    request_control::estimate_text_tokens,
 };
 
 const MAX_WS_FRAME_BYTES: usize = 4 * 1024 * 1024;
@@ -493,7 +494,10 @@ fn build_event_push_receipt(frame: &Value) -> Option<Value> {
     if frame["type"].as_str() != Some("event.push") {
         return None;
     }
-    let origin_id = frame.get("id").and_then(Value::as_str)?;
+    let Some(origin_id) = frame["id"].as_str().filter(|id| !id.trim().is_empty()) else {
+        tracing::debug!("skipped Today WebSocket event receipt with missing or invalid origin ID");
+        return None;
+    };
     let origin_type = event_push_kind(frame).unwrap_or("event.push");
     let mut receipt = json!({
         "type": "client.received",
@@ -507,6 +511,14 @@ fn build_event_push_receipt(frame: &Value) -> Option<Value> {
         receipt["originTimestamp"] = ts.clone();
     }
     Some(receipt)
+}
+
+fn queue_event_receipt(frame: &Value, receipts: &mpsc::Sender<Value>) {
+    if let Some(receipt) = build_event_push_receipt(frame)
+        && let Err(error) = receipts.try_send(receipt)
+    {
+        tracing::debug!(%error, "dropped Today WebSocket event receipt");
+    }
 }
 
 fn emit_ws_frame(frame: &Value, event_tx: &mpsc::UnboundedSender<WsEvent>) -> bool {
@@ -579,8 +591,80 @@ pub(crate) fn parse_usage(value: &Value) -> TokenUsage {
 }
 
 struct Outgoing {
-    value: Value,
+    message: Message,
+    invocation_receipt: Option<Value>,
     sent: oneshot::Sender<bool>,
+}
+
+async fn send_receipt(
+    sink: &mut (impl Sink<Message, Error = WsError> + Unpin),
+    receipt: Value,
+    limit: Duration,
+) -> Result<(), WsError> {
+    let text = match serde_json::to_string(&receipt) {
+        Ok(text) => text,
+        Err(error) => {
+            tracing::warn!(%error, "dropped Today WebSocket receipt during serialization");
+            return Ok(());
+        }
+    };
+    match tokio::time::timeout(limit, sink.send(Message::Text(text.into()))).await {
+        Ok(Ok(())) => {}
+        Ok(Err(error @ (WsError::WriteBufferFull(_) | WsError::Capacity(_)))) => {
+            tracing::warn!(%error, "dropped Today WebSocket receipt at the write buffer");
+        }
+        Err(_) => {
+            // A timed-out send can leave frame bytes buffered in the sink.
+            tracing::warn!("Today WebSocket receipt write timed out with delivery unconfirmed");
+        }
+        Ok(Err(error)) => {
+            tracing::warn!(%error, "Today WebSocket transport failed while writing a receipt");
+            return Err(error);
+        }
+    }
+    Ok(())
+}
+
+async fn ws_writer(
+    mut sink: impl Sink<Message, Error = WsError> + Unpin,
+    mut outgoing: mpsc::Receiver<Outgoing>,
+    mut receipts: mpsc::Receiver<Value>,
+    mut flushes: mpsc::Receiver<()>,
+    mut ticks: Interval,
+    heartbeat: Message,
+    limit: Duration,
+) {
+    ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        // Flush tungstenite's automatic Pong and prioritize liveness and tool traffic.
+        tokio::select! {
+            biased;
+            Some(()) = flushes.recv() => {
+                if !tokio::time::timeout(limit, sink.flush())
+                    .await.is_ok_and(|result| result.is_ok()) { return; }
+            }
+            _ = ticks.tick() => {
+                if !tokio::time::timeout(limit, sink.send(heartbeat.clone()))
+                    .await.is_ok_and(|result| result.is_ok()) { return; }
+            }
+            frame = outgoing.recv() => {
+                let Some(frame) = frame else { return };
+                if frame.sent.is_closed() { continue; }
+                let ok = tokio::time::timeout(limit, sink.send(frame.message))
+                    .await.is_ok_and(|result| result.is_ok());
+                let _ = frame.sent.send(ok);
+                if !ok { return; }
+                if let Some(receipt) = frame.invocation_receipt
+                    && send_receipt(&mut sink, receipt, limit).await.is_err()
+                {
+                    return;
+                }
+            }
+            Some(receipt) = receipts.recv() => {
+                if send_receipt(&mut sink, receipt, limit).await.is_err() { return; }
+            }
+        }
+    }
 }
 
 pub struct TodayWsClient {
@@ -685,7 +769,6 @@ impl TodayWsClient {
                 }
             }
         }
-        let _hello_permit = http.control.acquire().await?;
         socket
             .send(text_frame(&json!({
                 "type": "device.hello",
@@ -694,8 +777,8 @@ impl TodayWsClient {
             })))
             .await
             .map_err(|_| ws_error("Today WebSocket hello failed"))?;
-        drop(_hello_permit);
         let (event_tx, events) = mpsc::unbounded_channel();
+        let (receipt_tx, receipts) = mpsc::channel::<Value>(64);
         loop {
             match socket.next().await {
                 Some(Ok(Message::Text(text))) => {
@@ -717,10 +800,7 @@ impl TodayWsClient {
                         if let Some(WsEvent::Failed { error, .. }) = parse_ws_event(&frame) {
                             return Err(error);
                         }
-                        if let Some(receipt) = build_event_push_receipt(&frame) {
-                            let _receipt_permit = http.control.acquire().await?;
-                            let _ = socket.send(text_frame(&receipt)).await;
-                        }
+                        queue_event_receipt(&frame, &receipt_tx);
                         let _ = emit_ws_frame(&frame, &event_tx);
                     }
                 }
@@ -738,54 +818,24 @@ impl TodayWsClient {
                 _ => {}
             }
         }
-        let _status_permit = http.control.acquire().await?;
-        socket
-            .send(text_frame(
-                &json!({"type": "client.status", "inChat": true}),
-            ))
-            .await
-            .map_err(|_| ws_error("Today WebSocket client status failed"))?;
-        drop(_status_permit);
-
-        let (send, mut outgoing) = mpsc::channel::<Outgoing>(32);
-        let (receipt_tx, mut receipts) = mpsc::channel::<Value>(64);
-        let (flush, mut flushes) = mpsc::channel::<()>(1);
-        let (mut sink, mut source) = socket.split();
+        let (send, outgoing) = mpsc::channel::<Outgoing>(32);
+        let (flush, flushes) = mpsc::channel::<()>(1);
+        let (sink, mut source) = socket.split();
         let heartbeat = Duration::from_millis(config.heartbeat_interval_ms.max(1));
         let limit = Duration::from_millis(config.ws_connect_timeout_ms);
-        let heartbeat_frame = json!({"type": "device.heartbeat", "deviceId": device_id});
-        let control = http.control.clone();
+        let heartbeat_frame =
+            text_frame(&json!({"type": "device.heartbeat", "deviceId": device_id}));
         let task = tokio::spawn(async move {
-            let writer = async move {
-                let mut ticks = tokio::time::interval_at(Instant::now() + heartbeat, heartbeat);
-                ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-                loop {
-                    tokio::select! {
-                        frame = outgoing.recv() => {
-                            let Some(frame) = frame else { return };
-                            if frame.sent.is_closed() { continue; }
-                            let ok = tokio::time::timeout(limit, sink.send(text_frame(&frame.value)))
-                                .await.is_ok_and(|result| result.is_ok());
-                            let _ = frame.sent.send(ok);
-                            if !ok { return; }
-                        }
-                        receipt = receipts.recv() => {
-                            let Some(receipt) = receipt else { continue };
-                            let _permit = match control.acquire().await { Ok(permit) => permit, Err(_) => return };
-                            if !tokio::time::timeout(limit, sink.send(text_frame(&receipt)))
-                                .await.is_ok_and(|result| result.is_ok()) { return; }
-                        }
-                        _ = ticks.tick() => {
-                            if !tokio::time::timeout(limit, sink.send(text_frame(&heartbeat_frame)))
-                                .await.is_ok_and(|result| result.is_ok()) { return; }
-                        }
-                        flush = flushes.recv() => {
-                            if flush.is_none() || !tokio::time::timeout(limit, sink.flush())
-                                .await.is_ok_and(|result| result.is_ok()) { return; }
-                        }
-                    }
-                }
-            };
+            let ticks = tokio::time::interval_at(Instant::now() + heartbeat, heartbeat);
+            let writer = ws_writer(
+                sink,
+                outgoing,
+                receipts,
+                flushes,
+                ticks,
+                heartbeat_frame,
+                limit,
+            );
             let receiver = async move {
                 while let Some(Ok(frame)) = source.next().await {
                     match frame {
@@ -799,9 +849,7 @@ impl TodayWsClient {
                                 continue;
                             }
                             if let Ok(frame) = serde_json::from_str::<Value>(&text) {
-                                if let Some(receipt) = build_event_push_receipt(&frame) {
-                                    let _ = receipt_tx.try_send(receipt);
-                                }
+                                queue_event_receipt(&frame, &receipt_tx);
                                 if !emit_ws_frame(&frame, &event_tx) {
                                     return;
                                 }
@@ -845,8 +893,7 @@ impl TodayWsClient {
         &self,
         request: &InvocationRequest,
     ) -> Result<(), TodayHttpError> {
-        self.write(json!({"type": "invocation.ack", "invocationId": request.invocation_id}))
-            .await?;
+        let ack = json!({"type": "invocation.ack", "invocationId": request.invocation_id});
         let mut receipt = json!({
             "type": "client.received",
             "originId": request.origin_id,
@@ -855,15 +902,18 @@ impl TodayWsClient {
         if let Some(seq) = request.seq {
             receipt["originSeq"] = json!(seq);
         }
-        self.write(receipt).await
+        self.write(text_frame(&ack), Some(receipt)).await
     }
 
     pub async fn send_invocation_progress(
         &self,
         invocation_id: &str,
     ) -> Result<(), TodayHttpError> {
-        self.write(json!({"type": "invocation.progress", "invocationId": invocation_id}))
-            .await
+        self.write(
+            text_frame(&json!({"type": "invocation.progress", "invocationId": invocation_id})),
+            None,
+        )
+        .await
     }
 
     pub async fn send_invocation_result(
@@ -871,6 +921,16 @@ impl TodayWsClient {
         invocation_id: &str,
         output: Result<Value, &str>,
     ) -> Result<(), TodayHttpError> {
+        let frame = self.invocation_result_frame(invocation_id, output);
+        self.reserve_invocation_results(std::slice::from_ref(&frame))?;
+        self.send_reserved_invocation_result(frame).await
+    }
+
+    pub(super) fn invocation_result_frame(
+        &self,
+        invocation_id: &str,
+        output: Result<Value, &str>,
+    ) -> String {
         let frame = match output {
             Ok(data) => {
                 let data = match (self.data_mode, data) {
@@ -886,19 +946,46 @@ impl TodayWsClient {
                 "error": {"code": "TOOL_EXECUTION_ERROR", "message": redact_text(message)},
             }),
         };
-        self.write(frame).await
+        frame.to_string()
     }
 
-    async fn write(&self, value: Value) -> Result<(), TodayHttpError> {
-        if value["type"] == "invocation.result" {
-            self.control.reserve_tokens(
-                (value.to_string().len() as u64).saturating_add(self.output_token_reserve),
-            )?;
+    pub(super) fn reserve_invocation_results(
+        &self,
+        frames: &[String],
+    ) -> Result<(), TodayHttpError> {
+        if frames.is_empty() {
+            return Ok(());
         }
-        let _permit = self.control.acquire().await?;
+        let output_reserve = u128::from(self.output_token_reserve);
+        let estimate = frames.iter().fold(0u128, |total, frame| {
+            total.saturating_add(u128::from(estimate_text_tokens(frame)) + output_reserve)
+        });
+        self.control.reserve_tpm(estimate)
+    }
+
+    /// Writes a frame already covered by `reserve_invocation_results`.
+    pub(super) async fn send_reserved_invocation_result(
+        &self,
+        text: String,
+    ) -> Result<(), TodayHttpError> {
+        self.write(Message::Text(text.into()), None).await
+    }
+
+    async fn write(
+        &self,
+        message: Message,
+        invocation_receipt: Option<Value>,
+    ) -> Result<(), TodayHttpError> {
         let sent = tokio::time::timeout(self.send_timeout, async {
             let (tx, rx) = oneshot::channel();
-            self.send.send(Outgoing { value, sent: tx }).await.ok()?;
+            self.send
+                .send(Outgoing {
+                    message,
+                    invocation_receipt,
+                    sent: tx,
+                })
+                .await
+                .ok()?;
             rx.await.ok().filter(|&sent| sent)
         })
         .await;
@@ -1181,6 +1268,277 @@ mod tests {
             }
             _ => panic!("expected a typed WS failure"),
         }
+    }
+
+    #[tokio::test]
+    async fn connected_tool_frames_and_receipts_bypass_http_admission_and_keep_tpm() {
+        use axum::{
+            Json, Router,
+            extract::{
+                WebSocketUpgrade,
+                ws::{Message as ServerMessage, WebSocket},
+            },
+            routing::{get, post},
+        };
+        use std::{collections::HashMap, sync::Arc};
+        use tokio::{net::TcpListener, sync::Notify, time::timeout};
+
+        const STREAM_RECEIPTS: usize = 32;
+        const INVOCATIONS: usize = 4;
+
+        async fn serve_frames(
+            mut socket: WebSocket,
+            stream: Arc<Notify>,
+            observe: mpsc::UnboundedSender<Value>,
+        ) {
+            let Some(Ok(ServerMessage::Text(hello))) = socket.recv().await else {
+                panic!("expected device.hello");
+            };
+            assert_eq!(
+                serde_json::from_str::<Value>(&hello).unwrap()["type"],
+                "device.hello"
+            );
+            for frame in [
+                json!({"type": "event.push", "id": "before-hello-ack"}),
+                json!({"type": "cloud.hello_ack"}),
+            ] {
+                socket
+                    .send(ServerMessage::Text(frame.to_string().into()))
+                    .await
+                    .unwrap();
+            }
+            stream.notified().await;
+            for frame in (0..STREAM_RECEIPTS)
+                .map(|index| json!({"type": "event.push", "id": format!("event-{index}")}))
+                .chain((0..INVOCATIONS).map(|index| {
+                    json!({
+                        "type": "invocation.request",
+                        "id": format!("origin-{index}"),
+                        "invocationId": format!("tool-{index}"),
+                        "capabilityId": "test-tool",
+                    })
+                }))
+            {
+                socket
+                    .send(ServerMessage::Text(frame.to_string().into()))
+                    .await
+                    .unwrap();
+            }
+            while let Some(Ok(ServerMessage::Text(text))) = socket.recv().await {
+                if observe.send(serde_json::from_str(&text).unwrap()).is_err() {
+                    break;
+                }
+            }
+        }
+
+        let stream = Arc::new(Notify::new());
+        let (observe, mut observed) = mpsc::unbounded_channel::<Value>();
+        let app = Router::new()
+            .route(
+                constants::WS_TICKET,
+                post(|| async { Json(json!({"ticket": "local-test-ticket"})) }),
+            )
+            .route(
+                constants::WS_PATH,
+                get({
+                    let stream = stream.clone();
+                    move |upgrade: WebSocketUpgrade| {
+                        let stream = stream.clone();
+                        let observe = observe.clone();
+                        async move {
+                            upgrade.on_upgrade(move |socket| serve_frames(socket, stream, observe))
+                        }
+                    }
+                }),
+            );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let config = GatewayConfig {
+            api_base_url: format!("http://{address}"),
+            ws_base_url: format!("ws://{address}"),
+            ws_connect_timeout_ms: 5_000,
+            heartbeat_interval_ms: 30,
+            upstream_rpm: 60,
+            upstream_max_concurrent: 1,
+            upstream_jitter_ms: 0,
+            upstream_tpm: 500,
+            upstream_output_token_reserve: 64,
+            ..GatewayConfig::default()
+        };
+        let http = TodayHttpClient::new(&config).unwrap();
+        let mut ws = TodayWsClient::connect(&config, &http, "test-jwt", "test-device")
+            .await
+            .unwrap();
+        let _http_permit = http.control.acquire().await.unwrap();
+        http.control.reserve_tokens(100).unwrap();
+        http.control
+            .observe(
+                Ok(reqwest::StatusCode::TOO_MANY_REQUESTS),
+                Some(Duration::from_secs(60)),
+            )
+            .await;
+        stream.notify_one();
+
+        timeout(Duration::from_secs(3), async {
+            for _ in 0..INVOCATIONS {
+                let Some(WsEvent::Invocation(request)) = ws.next_event().await else {
+                    panic!("expected a tool invocation");
+                };
+                ws.send_invocation_ack(&request).await.unwrap();
+                ws.send_invocation_progress(&request.invocation_id)
+                    .await
+                    .unwrap();
+                ws.send_invocation_result(&request.invocation_id, Ok(json!("ok")))
+                    .await
+                    .unwrap();
+            }
+            let error = ws
+                .send_invocation_result("over-budget", Ok(json!("ok")))
+                .await
+                .unwrap_err();
+            assert_eq!(error.status, Some(reqwest::StatusCode::TOO_MANY_REQUESTS));
+            assert_eq!(error.kind, HttpErrorKind::Unavailable);
+
+            let expected = [
+                ("client.received", 1 + STREAM_RECEIPTS + INVOCATIONS),
+                ("invocation.ack", INVOCATIONS),
+                ("invocation.progress", INVOCATIONS),
+                ("invocation.result", INVOCATIONS),
+                ("device.heartbeat", 1),
+            ];
+            let mut counts = HashMap::<String, usize>::new();
+            while expected
+                .iter()
+                .any(|(kind, min)| counts.get(*kind).unwrap_or(&0) < min)
+            {
+                let frame = observed.recv().await.expect("WebSocket closed");
+                *counts
+                    .entry(frame["type"].as_str().unwrap().to_owned())
+                    .or_default() += 1;
+            }
+            assert!(!ws.is_closed());
+        })
+        .await
+        .expect("WebSocket frames must flow while the HTTP permit is held");
+        server.abort();
+    }
+
+    use tokio::io::DuplexStream;
+    use tokio_tungstenite::{
+        WebSocketStream,
+        tungstenite::protocol::{Role, WebSocketConfig},
+    };
+
+    async fn websocket_pair(
+        client_config: Option<WebSocketConfig>,
+    ) -> (WebSocketStream<DuplexStream>, WebSocketStream<DuplexStream>) {
+        let (client, server) = tokio::io::duplex(8192);
+        (
+            WebSocketStream::from_raw_socket(client, Role::Client, client_config).await,
+            WebSocketStream::from_raw_socket(server, Role::Server, None).await,
+        )
+    }
+
+    #[tokio::test]
+    async fn writer_prioritizes_pong_heartbeat_and_outgoing_over_pending_receipts() {
+        let (mut socket, mut peer) = websocket_pair(None).await;
+        let payload = b"ping".to_vec().into();
+        let ping = Message::Ping(payload);
+        peer.send(ping.clone()).await.unwrap();
+        assert_eq!(socket.next().await.unwrap().unwrap(), ping);
+        let (sink, _) = socket.split();
+        let (send, outgoing) = mpsc::channel(1);
+        let (send_receipt, receipts) = mpsc::channel(64);
+        let (flush, flushes) = mpsc::channel(1);
+        let (sent, confirmed) = oneshot::channel();
+        let tool = text_frame(&json!({"type": "invocation.progress", "invocationId": "tool"}));
+        send.try_send(Outgoing {
+            message: tool.clone(),
+            invocation_receipt: None,
+            sent,
+        })
+        .unwrap();
+        flush.try_send(()).unwrap();
+        for index in 0..48 {
+            send_receipt
+                .try_send(json!({"type": "client.received", "originId": index}))
+                .unwrap();
+        }
+
+        let period = Duration::from_secs(60);
+        let heartbeat = text_frame(&json!({"type": "device.heartbeat"}));
+        let writer = tokio::spawn(ws_writer(
+            sink,
+            outgoing,
+            receipts,
+            flushes,
+            tokio::time::interval_at(Instant::now() - Duration::from_secs(1), period),
+            heartbeat.clone(),
+            Duration::from_secs(2),
+        ));
+        tokio::time::timeout(Duration::from_secs(2), async {
+            for expected in [
+                Message::Pong(b"ping".to_vec().into()),
+                heartbeat,
+                tool,
+                text_frame(&json!({"type": "client.received", "originId": 0})),
+            ] {
+                assert_eq!(peer.next().await.unwrap().unwrap(), expected);
+            }
+            assert!(confirmed.await.unwrap());
+        })
+        .await
+        .unwrap();
+        drop(send);
+        writer.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn writer_continues_after_receipt_buffer_error_and_exits_on_disconnection() {
+        let client_config = WebSocketConfig::default()
+            .write_buffer_size(0)
+            .max_write_buffer_size(256);
+        let (socket, mut peer) = websocket_pair(Some(client_config)).await;
+        let (sink, _) = socket.split();
+        let (send, outgoing) = mpsc::channel(1);
+        let (send_receipt, receipts) = mpsc::channel(2);
+        let (_flush, flushes) = mpsc::channel(1);
+        let invalid = json!({"type": "client.received", "originId": "x".repeat(256)});
+        let valid = json!({"type": "client.received", "originId": "event"});
+        let (sent, confirmed) = oneshot::channel();
+        let ack = text_frame(&json!({"type": "invocation.ack", "invocationId": "tool"}));
+        send.try_send(Outgoing {
+            message: ack.clone(),
+            invocation_receipt: Some(invalid.clone()),
+            sent,
+        })
+        .unwrap();
+        send_receipt.try_send(invalid).unwrap();
+        send_receipt.try_send(valid.clone()).unwrap();
+
+        let period = Duration::from_secs(60);
+        let writer = tokio::spawn(ws_writer(
+            sink,
+            outgoing,
+            receipts,
+            flushes,
+            tokio::time::interval_at(Instant::now() + period, period),
+            text_frame(&json!({"type": "device.heartbeat"})),
+            Duration::from_secs(2),
+        ));
+        tokio::time::timeout(Duration::from_secs(2), async {
+            assert_eq!(peer.next().await.unwrap().unwrap(), ack);
+            assert!(confirmed.await.unwrap());
+            assert_eq!(peer.next().await.unwrap().unwrap(), text_frame(&valid));
+            assert!(!writer.is_finished());
+
+            drop(peer);
+            send_receipt.try_send(valid).unwrap();
+            writer.await.unwrap();
+        })
+        .await
+        .expect("the writer should survive receipt errors and exit on transport failure");
     }
 
     #[tokio::test]

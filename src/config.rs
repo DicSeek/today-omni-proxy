@@ -105,7 +105,7 @@ impl Default for GatewayConfig {
             tool_result_max_bytes: 122_880,
             max_devices_per_account: 3,
             upstream_rpm: 60,
-            upstream_tpm: 120_000,
+            upstream_tpm: 600_000,
             upstream_output_token_reserve: 4096,
             upstream_qps: 2,
             upstream_max_concurrent: 4,

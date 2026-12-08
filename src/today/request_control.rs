@@ -12,9 +12,22 @@ use tokio::{
     time::Instant,
 };
 
+const TPM_WINDOW: Duration = Duration::from_secs(60);
+
+pub(crate) fn estimate_utf8_bytes_tokens(bytes: &[u8]) -> u64 {
+    let ascii = bytes.iter().filter(|byte| byte.is_ascii()).count() as u64;
+    let non_ascii = bytes.len() as u64 - ascii;
+    ascii.div_ceil(4).saturating_add(non_ascii.div_ceil(2))
+}
+
+pub(crate) fn estimate_text_tokens(text: &str) -> u64 {
+    estimate_utf8_bytes_tokens(text.as_bytes())
+}
+
 pub(crate) struct RequestControl {
     permits: Arc<Semaphore>,
     state: Mutex<State>,
+    tokens: Mutex<VecDeque<(Instant, u64)>>,
     admission: AsyncMutex<()>,
     interval: Duration,
     jitter_ms: u64,
@@ -28,7 +41,6 @@ struct State {
     next_request: Instant,
     failures: u8,
     open_until: Option<Instant>,
-    tokens: VecDeque<(Instant, u64)>,
 }
 
 impl RequestControl {
@@ -49,8 +61,8 @@ impl RequestControl {
                 next_request: Instant::now(),
                 failures: 0,
                 open_until: None,
-                tokens: VecDeque::new(),
             }),
+            tokens: Mutex::default(),
             admission: AsyncMutex::new(()),
             interval: Duration::from_secs_f64(
                 (60.0 / config.upstream_rpm as f64).max(1.0 / config.upstream_qps as f64),
@@ -207,33 +219,65 @@ impl RequestControl {
         }
     }
 
-    /// Conservative admission budget: UTF-8 input bytes plus a configured output
-    /// reservation. This is deliberately an upper estimate, not measured usage.
+    /// Checks the HTTP circuit and reserves estimated tokens for an API request.
     pub(crate) fn reserve_tokens(&self, estimate: u64) -> Result<(), TodayHttpError> {
-        let mut state = self.state.lock().unwrap();
+        let state = self.state.lock().unwrap();
         Self::check_circuit(&state)?;
-        let now = Instant::now();
-        while state
-            .tokens
+        self.reserve_tpm(u128::from(estimate))
+    }
+
+    /// Applies the shared TPM budget independently of HTTP request admission.
+    pub(crate) fn reserve_tpm(&self, estimate: u128) -> Result<(), TodayHttpError> {
+        let mut tokens = self.tokens.lock().unwrap();
+        self.reserve_tokens_at(&mut tokens, estimate, Instant::now())
+    }
+
+    fn reserve_tokens_at(
+        &self,
+        tokens: &mut VecDeque<(Instant, u64)>,
+        estimate: u128,
+        now: Instant,
+    ) -> Result<(), TodayHttpError> {
+        while tokens
             .front()
-            .is_some_and(|(at, _)| now.duration_since(*at) >= Duration::from_secs(60))
+            .is_some_and(|(at, _)| now.duration_since(*at) >= TPM_WINDOW)
         {
-            state.tokens.pop_front();
+            tokens.pop_front();
         }
-        let used = state
-            .tokens
+        let used = tokens
             .iter()
             .fold(0u64, |total, (_, count)| total.saturating_add(*count));
-        if estimate.saturating_add(used) > self.tpm {
+        let fits = |used| estimate <= u128::from(self.tpm.saturating_sub(used));
+        if !fits(used) {
+            let mut retry_after = TPM_WINDOW;
+            if fits(0) {
+                let mut remaining = used;
+                for &(at, count) in tokens.iter() {
+                    remaining = remaining.saturating_sub(count);
+                    if fits(remaining) {
+                        let wait = (at + TPM_WINDOW).saturating_duration_since(now);
+                        let seconds = wait.as_secs() + u64::from(wait.subsec_nanos() != 0);
+                        retry_after = Duration::from_secs(seconds.max(1));
+                        break;
+                    }
+                }
+            }
+            tracing::warn!(
+                estimate,
+                used,
+                tpm = self.tpm,
+                retry_after_secs = retry_after.as_secs(),
+                "local upstream TPM budget exhausted"
+            );
             let mut error = TodayHttpError::new(
                 HttpErrorKind::Unavailable,
                 "local upstream TPM budget exhausted (conservative estimate)",
             );
             error.status = Some(StatusCode::TOO_MANY_REQUESTS);
-            error.retry_after = Some(Duration::from_secs(60));
+            error.retry_after = Some(retry_after);
             return Err(error);
         }
-        state.tokens.push_back((now, estimate));
+        tokens.push_back((now, estimate as u64));
         Ok(())
     }
 
@@ -249,7 +293,7 @@ impl RequestControl {
 mod tests {
     use super::*;
 
-    fn control() -> Arc<RequestControl> {
+    fn control(tpm: u64) -> Arc<RequestControl> {
         let mut config = GatewayConfig::default();
         let suffix = uuid::Uuid::new_v4();
         config.auth_base_url = format!("https://auth-{suffix}.example.test");
@@ -257,13 +301,14 @@ mod tests {
         config.ws_base_url = format!("wss://ws-{suffix}.example.test");
         config.upstream_rpm = 60;
         config.upstream_qps = 60;
+        config.upstream_tpm = tpm;
         config.upstream_jitter_ms = 0;
         RequestControl::shared(&config)
     }
 
     #[tokio::test]
     async fn global_429_breaker_honors_retry_after_and_denies_queued_work() {
-        let control = control();
+        let control = control(20);
         control
             .observe(
                 Ok(StatusCode::TOO_MANY_REQUESTS),
@@ -277,7 +322,7 @@ mod tests {
 
     #[test]
     fn otp_cooldown_applies_per_phone_and_across_phone_bursts() {
-        let control = control();
+        let control = control(20);
         control.reserve_otp("+8613800000000").unwrap();
         let same_phone = control.reserve_otp("+8613800000000").unwrap_err();
         assert_eq!(same_phone.status, Some(StatusCode::TOO_MANY_REQUESTS));
@@ -287,18 +332,73 @@ mod tests {
 
     #[test]
     fn conservative_tpm_budget_rejects_excess_input() {
-        let mut config = GatewayConfig::default();
-        let suffix = uuid::Uuid::new_v4();
-        config.auth_base_url = format!("https://auth-{suffix}.example.test");
-        config.api_base_url = format!("https://api-{suffix}.example.test");
-        config.ws_base_url = format!("wss://ws-{suffix}.example.test");
-        config.upstream_tpm = 20;
-        config.upstream_output_token_reserve = 10;
-        let control = RequestControl::shared(&config);
+        let control = control(20);
         control.reserve_tokens(10).unwrap();
         assert_eq!(
             control.reserve_tokens(11).unwrap_err().status,
             Some(StatusCode::TOO_MANY_REQUESTS)
         );
+    }
+
+    #[test]
+    fn tpm_rejects_totals_beyond_u64_max_without_charging() {
+        let control = control(u64::MAX);
+        let limit = u128::from(u64::MAX);
+        assert_eq!(
+            control.reserve_tpm(limit + 1).unwrap_err().status,
+            Some(StatusCode::TOO_MANY_REQUESTS),
+        );
+        control.reserve_tpm(limit).unwrap();
+        assert_eq!(
+            control.reserve_tpm(1).unwrap_err().status,
+            Some(StatusCode::TOO_MANY_REQUESTS),
+        );
+    }
+
+    #[test]
+    fn token_estimates_group_ascii_and_non_ascii_bytes() {
+        for (text, estimate) in [
+            ("", 0),
+            ("hello world", 3),
+            (r#"{"ok":true}"#, 3),
+            ("中", 2),
+            ("中文", 3),
+            ("a中", 3),
+        ] {
+            assert_eq!(
+                estimate_utf8_bytes_tokens(text.as_bytes()),
+                estimate,
+                "{text:?}"
+            );
+            assert_eq!(estimate_text_tokens(text), estimate, "{text:?}");
+        }
+        assert_eq!(estimate_utf8_bytes_tokens(b"\x00\x7f\x80\xff"), 2);
+    }
+
+    #[test]
+    fn tpm_retry_after_waits_for_sufficient_expirations() {
+        let control = control(20);
+        let start = Instant::now();
+        let now = start + Duration::from_secs(60);
+        let mut tokens = VecDeque::from([
+            (start, 20),
+            (start + Duration::from_secs(5), 5),
+            (start + Duration::from_millis(14_750), 9),
+            (start + Duration::from_secs(50), 6),
+        ]);
+        let error = control.reserve_tokens_at(&mut tokens, 12, now).unwrap_err();
+        assert_eq!(error.status, Some(StatusCode::TOO_MANY_REQUESTS));
+        assert_eq!(error.retry_after, Some(Duration::from_secs(15)));
+        assert_eq!(tokens.len(), 3);
+        control
+            .reserve_tokens_at(&mut tokens, 12, now + Duration::from_secs(15))
+            .unwrap();
+    }
+
+    #[test]
+    fn tpm_retry_after_is_one_minute_for_oversized_request() {
+        let error = control(20).reserve_tokens(21).unwrap_err();
+        assert_eq!(error.status, Some(StatusCode::TOO_MANY_REQUESTS));
+        assert_eq!(error.retry_after, Some(Duration::from_secs(60)));
     }
 }

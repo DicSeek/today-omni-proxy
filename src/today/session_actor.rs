@@ -83,6 +83,11 @@ enum Command {
     },
 }
 
+enum TurnSetupError {
+    Failed(TodayHttpError),
+    ResumeRateLimited(TodayHttpError),
+}
+
 #[derive(Clone)]
 struct ActorHandle {
     id: String,
@@ -696,7 +701,6 @@ impl TodaySessionActor {
                 None
             }
         };
-        self.clear_idle_lease();
         let response_id = format!("resp_{}", Uuid::new_v4().simple());
         let (events, receiver) = mpsc::unbounded_channel();
         let (recovery, recovery_updates) = watch::channel(RecoveryMeta::default());
@@ -709,7 +713,7 @@ impl TodaySessionActor {
         };
         let idempotency_key = (!request.tool_outputs.is_empty())
             .then(|| tool_idempotency_key(&request.tool_outputs, session_key.as_deref()));
-        self.turn = Some(ActiveTurn {
+        let turn = ActiveTurn {
             response_id: response_id.clone(),
             model_name: model_name.clone(),
             events,
@@ -723,18 +727,22 @@ impl TodaySessionActor {
             ws_live_progress: false,
             idempotency_key,
             recorded_events: Vec::new(),
-        });
+        };
         let limit = Duration::from_millis(self.config.turn_timeout_ms);
         let result = tokio::select! {
             biased;
-            _ = reply.closed() => Err(actor_error("Today consumer disconnected")),
+            _ = reply.closed() => Err(TurnSetupError::Failed(actor_error("Today consumer disconnected"))),
             res = timeout(limit, async {
                 if request.tool_outputs.is_empty() {
-                    self.begin(request, mapper.expect("begin has mapper")).await
+                    self.clear_idle_lease();
+                    self.turn = Some(turn);
+                    self.begin(request, mapper.expect("begin has mapper"))
+                        .await
+                        .map_err(TurnSetupError::Failed)
                 } else {
-                    self.resume(request, mapper).await
+                    self.resume(request, mapper, turn).await
                 }
-            }) => res.unwrap_or_else(|_| Err(actor_error("Today turn setup timed out"))),
+            }) => res.unwrap_or_else(|_| Err(TurnSetupError::Failed(actor_error("Today turn setup timed out")))),
         };
         match result {
             Ok(()) => {
@@ -759,7 +767,10 @@ impl TodaySessionActor {
                     self.abort_disconnected_consumer().await;
                 }
             }
-            Err(error) => {
+            Err(TurnSetupError::ResumeRateLimited(error)) => {
+                let _ = reply.send(Err(error));
+            }
+            Err(TurnSetupError::Failed(error)) => {
                 self.fail(&error.to_string());
                 let _ = reply.send(Err(error));
             }
@@ -851,9 +862,11 @@ impl TodaySessionActor {
         &mut self,
         request: NormalizedTurnRequest,
         new_mapper: Option<ToolMapper>,
-    ) -> Result<(), TodayHttpError> {
-        let model_changed = !request.model.trim().is_empty()
-            && self.accounts.resolve_model_id(&request.model) != self.model;
+        turn: ActiveTurn,
+    ) -> Result<(), TurnSetupError> {
+        let model = (!request.model.trim().is_empty())
+            .then(|| self.accounts.resolve_model_id(&request.model))
+            .filter(|model| model != &self.model);
         let instructions_changed = (request.instructions_specified
             || !request.instructions.is_empty())
             && request.instructions != self.instructions;
@@ -863,38 +876,25 @@ impl TodaySessionActor {
             || request.tool_choice != ToolChoiceSpec::Auto)
             && request.tool_choice != self.tool_choice;
         let policy_changed =
-            model_changed || instructions_changed || tools_changed || tool_choice_changed;
+            model.is_some() || instructions_changed || tools_changed || tool_choice_changed;
 
         let mut native = !policy_changed
             && self.state == ActorState::SuspendedWaitingTools
-            && self.ws.as_ref().is_some_and(|ws| !ws.is_closed());
-        if instructions_changed {
-            self.instructions = request.instructions;
-        }
-        if model_changed {
-            self.model = self.accounts.resolve_model_id(&request.model);
-        }
-        if tools_changed {
-            self.tools = request.tools;
-        }
-        if tool_choice_changed {
-            self.tool_choice = request.tool_choice;
-        }
-        if let Some(mapper) = new_mapper
-            && (tools_changed || tool_choice_changed)
-        {
-            self.mapper = Some(mapper);
-        }
+            && self.ws.as_ref().is_some_and(|ws| !ws.is_closed())
+            && self
+                .awaiting_calls
+                .iter()
+                .all(|call| call.cancelled || call.upstream_id.is_some());
+        let ws = self.ws.as_ref().filter(|_| native);
+
         let mut outputs: HashMap<_, _> = request
             .tool_outputs
             .into_iter()
             .map(|output| (output.call_id.clone(), output))
             .collect();
-        let pending = std::mem::take(&mut self.awaiting_calls);
-        self.remove_call_routes(&pending);
-        self.progress_deadline = None;
-        let mut results = Vec::new();
-        for call in pending {
+        let mut tool_history = Vec::new();
+        let mut frames = Vec::new();
+        for call in &self.awaiting_calls {
             let Some(output) = outputs
                 .remove(&call.call.call_id)
                 .filter(|_| !call.cancelled)
@@ -907,11 +907,6 @@ impl TodaySessionActor {
                 .map(str::to_owned)
                 .unwrap_or_else(|| output.output.to_string());
             let shortened = truncate_tool_result(&text, self.config.tool_result_max_bytes);
-            let data = if shortened == text {
-                output.output
-            } else {
-                Value::String(shortened.clone())
-            };
             let label = if output.is_error {
                 "tool error"
             } else {
@@ -922,37 +917,61 @@ impl TodaySessionActor {
             } else {
                 shortened.clone()
             };
-            self.batch_history.push(NormalizedMessage::new(
+            tool_history.push(NormalizedMessage::new(
                 label,
                 format!("{} ({}):\n{context}", call.call.name, call.call.call_id),
             ));
-            results.push((call.upstream_id, output.is_error, data, shortened));
-        }
-        let fresh = self.fresh_messages(request.messages);
-        self.batch_history.extend(fresh);
-        if native {
-            let ws = self.ws.as_ref().expect("live WebSocket");
-            for (upstream, is_error, data, text) in results {
-                if self
-                    .binding
-                    .as_ref()
-                    .is_none_or(|lease| !self.accounts.account_available(lease.account_id()))
-                {
-                    return Err(actor_error("Today account is cooling down or quarantined"));
-                }
-                let Some(id) = upstream else {
-                    native = false;
-                    break;
-                };
-                let outcome = if is_error {
-                    Err(text.as_str())
+            if let Some(ws) = ws {
+                let id = call.upstream_id.as_deref().expect("native invocation ID");
+                let outcome = if output.is_error {
+                    Err(shortened.as_str())
+                } else if shortened == text {
+                    Ok(output.output)
                 } else {
-                    Ok(data)
+                    Ok(Value::String(shortened))
                 };
-                if let Err(error) = ws.send_invocation_result(&id, outcome).await {
-                    if error.kind != HttpErrorKind::Transport {
-                        return Err(error);
-                    }
+                frames.push(ws.invocation_result_frame(id, outcome));
+            }
+        }
+
+        // Leave the suspended turn and its call routes intact if TPM admission fails.
+        if let Some(ws) = ws
+            && !frames.is_empty()
+        {
+            self.ensure_resume_account_available()?;
+            ws.reserve_invocation_results(&frames)
+                .map_err(TurnSetupError::ResumeRateLimited)?;
+        }
+        self.clear_idle_lease();
+        self.turn = Some(turn);
+        if instructions_changed {
+            self.instructions = request.instructions;
+        }
+        if let Some(model) = model {
+            self.model = model;
+        }
+        if tools_changed {
+            self.tools = request.tools;
+        }
+        if tool_choice_changed {
+            self.tool_choice = request.tool_choice;
+        }
+        if let Some(mapper) = new_mapper
+            && (tools_changed || tool_choice_changed)
+        {
+            self.mapper = Some(mapper);
+        }
+        let pending = std::mem::take(&mut self.awaiting_calls);
+        self.remove_call_routes(&pending);
+        self.progress_deadline = None;
+        let fresh = self.fresh_messages(request.messages);
+        self.batch_history
+            .extend(tool_history.into_iter().chain(fresh));
+
+        if let Some(ws) = ws {
+            for frame in frames {
+                self.ensure_resume_account_available()?;
+                if ws.send_reserved_invocation_result(frame).await.is_err() {
                     native = false;
                     break;
                 }
@@ -977,8 +996,21 @@ impl TodaySessionActor {
                 ws.shutdown().await;
             }
             self.queued_calls.clear();
-            self.rebuild().await
+            self.rebuild().await.map_err(TurnSetupError::Failed)
         }
+    }
+
+    fn ensure_resume_account_available(&self) -> Result<(), TurnSetupError> {
+        if self
+            .binding
+            .as_ref()
+            .is_none_or(|lease| !self.accounts.account_available(lease.account_id()))
+        {
+            return Err(TurnSetupError::Failed(actor_error(
+                "Today account is cooling down or quarantined",
+            )));
+        }
+        Ok(())
     }
 
     async fn ensure_connected(&mut self, preferred: Option<&str>) -> Result<(), TodayHttpError> {
