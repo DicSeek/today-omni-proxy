@@ -18,7 +18,7 @@ use crate::{
     config::MsgApiVersion,
     security::redact::redact_text,
     today::{
-        http_client::{HttpErrorKind, TodayHttpError},
+        http_client::{HttpErrorKind, LOCAL_TPM_LIMIT_EXCEEDED_PREFIX, TodayHttpError},
         session_actor::{SessionManager, ToolIdempotencyKey, TurnDispatchError, TurnSubscription},
     },
 };
@@ -124,6 +124,19 @@ impl From<TodayHttpError> for ApiError {
             .with_retry_after(error.retry_after);
         }
         match error.kind {
+            HttpErrorKind::Configuration
+                if error.status == Some(StatusCode::BAD_REQUEST)
+                    && error
+                        .to_string()
+                        .starts_with(LOCAL_TPM_LIMIT_EXCEEDED_PREFIX) =>
+            {
+                Self::new(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_request_error",
+                    "local_tpm_limit_exceeded",
+                    "This request exceeds the local upstream TPM limit. Use /compact to reduce context or raise TODAY_GW_UPSTREAM_TPM (or TODAY_UPSTREAM_TPM).",
+                )
+            }
             HttpErrorKind::Configuration => Self::invalid("Invalid Today tool configuration"),
             HttpErrorKind::Unavailable => match error.to_string().as_str() {
                 "tool output has no suspended Today call" => {
@@ -215,6 +228,13 @@ impl<'a> MessageContent<'a> {
             role,
             text,
             images: Vec::new(),
+        }
+    }
+
+    pub fn prepend_text(&mut self, prefix: &str) {
+        self.text.insert_str(0, prefix);
+        for (_, offset) in &mut self.images {
+            *offset += prefix.len();
         }
     }
 
@@ -655,6 +675,27 @@ pub(super) async fn dispatch(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn oversized_local_tpm_error_maps_to_actionable_bad_request() {
+        let mut error = TodayHttpError::new(
+            HttpErrorKind::Configuration,
+            &format!("{LOCAL_TPM_LIMIT_EXCEEDED_PREFIX}: estimated 21 tokens > UPSTREAM_TPM 20"),
+        );
+        error.status = Some(StatusCode::BAD_REQUEST);
+
+        let api_error = ApiError::from(error);
+        let detail = api_error.detail();
+        assert_eq!(detail["type"], "invalid_request_error");
+        assert_eq!(detail["code"], "local_tpm_limit_exceeded");
+        let message = detail["message"].as_str().unwrap();
+        for guidance in ["TODAY_GW_UPSTREAM_TPM", "TODAY_UPSTREAM_TPM", "/compact"] {
+            assert!(message.contains(guidance), "{message}");
+        }
+        let response = api_error.into_response();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert!(!response.headers().contains_key(header::RETRY_AFTER));
+    }
 
     #[test]
     fn rate_limit_errors_distinguish_local_tpm_from_upstream_429() {

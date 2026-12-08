@@ -1,7 +1,13 @@
 mod common;
 
-use common::mock_today_server::{Faults, MockToday};
 use std::sync::{Arc, Mutex};
+
+use common::{
+    gateway::Gateway,
+    mock_today_server::{Faults, MockToday, Scenario},
+};
+use reqwest::{StatusCode, header};
+use serde_json::{Value, json};
 use today_codex_gateway::{
     bridge::{ActorTurnEvent, NormalizedMessage, NormalizedTurnRequest},
     today::{account_pool::AccountStatus, http_client::HttpErrorKind},
@@ -81,6 +87,56 @@ impl Drop for Proxy {
     fn drop(&mut self) {
         self.task.abort();
     }
+}
+
+#[tokio::test]
+async fn local_tpm_distinguishes_oversized_requests_from_window_exhaustion() {
+    let gateway = Gateway::configure(Scenario::Simple, "fixture-account", |config| {
+        config.upstream_tpm = 512;
+        config.upstream_output_token_reserve = 1;
+    })
+    .await;
+    let request = |input: &str| {
+        gateway
+            .client
+            .post(gateway.url("/v1/responses"))
+            .json(&json!({"input": input, "stream": true}))
+    };
+
+    let oversized = "x".repeat(4 * 512 + 1);
+    let response = request(&oversized).send().await.unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert!(!response.headers().contains_key(header::RETRY_AFTER));
+    let body: Value = response.json().await.unwrap();
+    assert_eq!(body["error"]["type"], "invalid_request_error");
+    assert_eq!(body["error"]["code"], "local_tpm_limit_exceeded");
+    assert!(gateway.mock.audit().requests.is_empty());
+
+    // Each prompt fits by itself and uses more than half the window.
+    let input = "x".repeat(4 * 300);
+    let response = request(&input).send().await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(
+        response
+            .text()
+            .await
+            .unwrap()
+            .contains("event: response.completed")
+    );
+
+    let response = request(&input).send().await.unwrap();
+    assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+    let retry_after: u64 = response.headers()[header::RETRY_AFTER]
+        .to_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!((1..=60).contains(&retry_after));
+    let body: Value = response.json().await.unwrap();
+    assert_eq!(body["error"]["type"], "rate_limit_error");
+    assert_eq!(body["error"]["code"], "rate_limit_exceeded");
+    assert_eq!(gateway.mock.audit().requests.len(), 1);
+    gateway.server.shutdown().await.unwrap();
 }
 
 #[tokio::test]

@@ -142,6 +142,26 @@ fn input_items(input: &Value) -> Result<ParsedInput<'_>, ApiError> {
                         }
                         parsed.push(InputItem::Message(message_content(role, &item["content"])?));
                     }
+                    "agent_message" => {
+                        let mut content = message_content("user", &item["content"])?;
+                        if !content.text.is_empty() {
+                            let label = |key: &str| item[key].as_str().unwrap_or_default().trim();
+                            let prefix = match (label("author"), label("recipient")) {
+                                ("", "") => None,
+                                (author, "") => Some(format!("[agent_message from {author}]\n")),
+                                ("", recipient) => {
+                                    Some(format!("[agent_message to {recipient}]\n"))
+                                }
+                                (author, recipient) => {
+                                    Some(format!("[agent_message from {author} to {recipient}]\n"))
+                                }
+                            };
+                            if let Some(prefix) = prefix {
+                                content.prepend_text(&prefix);
+                            }
+                        }
+                        parsed.push(InputItem::Message(content));
+                    }
                     "input_image" | "image_url" | "input_text" | "output_text" | "text" => {
                         parsed.push(InputItem::Message(message_parts(
                             "user",
@@ -168,7 +188,16 @@ fn input_items(input: &Value) -> Result<ParsedInput<'_>, ApiError> {
                             arguments,
                         }));
                     }
-                    "function_call_output" | "custom_tool_call_output" => {
+                    "local_shell_call" => parsed.push(InputItem::Call(ToolCallItem {
+                        call_id: field(item, "call_id")?.into(),
+                        name: item["name"].as_str().unwrap_or("local_shell").into(),
+                        namespace: None,
+                        kind: ToolKind::LocalShell,
+                        arguments: item.get("action").cloned().unwrap_or(Value::Null),
+                    })),
+                    "function_call_output"
+                    | "custom_tool_call_output"
+                    | "local_shell_call_output" => {
                         let output = item
                             .get("output")
                             .ok_or_else(|| ApiError::invalid("Tool output is required"))?;
@@ -180,7 +209,8 @@ fn input_items(input: &Value) -> Result<ParsedInput<'_>, ApiError> {
                             is_error: item["is_error"].as_bool().unwrap_or_default(),
                         }));
                     }
-                    "reasoning" => {}
+                    "reasoning" | "tool_search_call" | "tool_search_output" | "web_search_call" => {
+                    }
                     "compaction" => has_compaction = true,
                     _ => return Err(ApiError::invalid(UNSUPPORTED_CONTENT)),
                 }

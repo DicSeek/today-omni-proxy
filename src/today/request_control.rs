@@ -1,5 +1,5 @@
 //! One governor shared by all auth, API and WS clients in a gateway instance.
-use super::http_client::{HttpErrorKind, TodayHttpError};
+use super::http_client::{HttpErrorKind, LOCAL_TPM_LIMIT_EXCEEDED_PREFIX, TodayHttpError};
 use crate::config::GatewayConfig;
 use reqwest::StatusCode;
 use std::{
@@ -238,6 +238,17 @@ impl RequestControl {
         estimate: u128,
         now: Instant,
     ) -> Result<(), TodayHttpError> {
+        if estimate > u128::from(self.tpm) {
+            let mut error = TodayHttpError::new(
+                HttpErrorKind::Configuration,
+                &format!(
+                    "{LOCAL_TPM_LIMIT_EXCEEDED_PREFIX}: estimated {estimate} tokens > UPSTREAM_TPM {}",
+                    self.tpm
+                ),
+            );
+            error.status = Some(StatusCode::BAD_REQUEST);
+            return Err(error);
+        }
         while tokens
             .front()
             .is_some_and(|(at, _)| now.duration_since(*at) >= TPM_WINDOW)
@@ -250,16 +261,14 @@ impl RequestControl {
         let fits = |used| estimate <= u128::from(self.tpm.saturating_sub(used));
         if !fits(used) {
             let mut retry_after = TPM_WINDOW;
-            if fits(0) {
-                let mut remaining = used;
-                for &(at, count) in tokens.iter() {
-                    remaining = remaining.saturating_sub(count);
-                    if fits(remaining) {
-                        let wait = (at + TPM_WINDOW).saturating_duration_since(now);
-                        let seconds = wait.as_secs() + u64::from(wait.subsec_nanos() != 0);
-                        retry_after = Duration::from_secs(seconds.max(1));
-                        break;
-                    }
+            let mut remaining = used;
+            for &(at, count) in tokens.iter() {
+                remaining = remaining.saturating_sub(count);
+                if fits(remaining) {
+                    let wait = (at + TPM_WINDOW).saturating_duration_since(now);
+                    let seconds = wait.as_secs() + u64::from(wait.subsec_nanos() != 0);
+                    retry_after = Duration::from_secs(seconds.max(1));
+                    break;
                 }
             }
             tracing::warn!(
@@ -346,7 +355,7 @@ mod tests {
         let limit = u128::from(u64::MAX);
         assert_eq!(
             control.reserve_tpm(limit + 1).unwrap_err().status,
-            Some(StatusCode::TOO_MANY_REQUESTS),
+            Some(StatusCode::BAD_REQUEST),
         );
         control.reserve_tpm(limit).unwrap();
         assert_eq!(
@@ -387,6 +396,7 @@ mod tests {
             (start + Duration::from_secs(50), 6),
         ]);
         let error = control.reserve_tokens_at(&mut tokens, 12, now).unwrap_err();
+        assert_eq!(error.kind, HttpErrorKind::Unavailable);
         assert_eq!(error.status, Some(StatusCode::TOO_MANY_REQUESTS));
         assert_eq!(error.retry_after, Some(Duration::from_secs(15)));
         assert_eq!(tokens.len(), 3);
@@ -396,9 +406,16 @@ mod tests {
     }
 
     #[test]
-    fn tpm_retry_after_is_one_minute_for_oversized_request() {
-        let error = control(20).reserve_tokens(21).unwrap_err();
-        assert_eq!(error.status, Some(StatusCode::TOO_MANY_REQUESTS));
-        assert_eq!(error.retry_after, Some(Duration::from_secs(60)));
+    fn oversized_tpm_request_is_rejected_without_charging_the_window() {
+        let control = control(20);
+        let error = control.reserve_tokens(21).unwrap_err();
+        assert_eq!(error.kind, HttpErrorKind::Configuration);
+        assert_eq!(error.status, Some(StatusCode::BAD_REQUEST));
+        assert_eq!(error.retry_after, None);
+        assert_eq!(
+            error.to_string(),
+            format!("{LOCAL_TPM_LIMIT_EXCEEDED_PREFIX}: estimated 21 tokens > UPSTREAM_TPM 20")
+        );
+        control.reserve_tokens(20).unwrap();
     }
 }

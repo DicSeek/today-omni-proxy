@@ -18,6 +18,9 @@ use crate::{
 
 use super::constants;
 
+pub(crate) const LOCAL_TPM_LIMIT_EXCEEDED_PREFIX: &str =
+    "local upstream TPM limit exceeded by single request";
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum HttpErrorKind {
     Configuration,

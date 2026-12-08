@@ -825,7 +825,7 @@ async fn large_png_fits_default_tpm_and_context_upload_still_counts_bytes() {
         config.upstream_tpm = default_tpm;
     })
     .await;
-    let png = png_with_comment(&vec![b'x'; 2560 * 1024]);
+    let png = png_with_comment(&vec![b'x'; 8 * 1024 * 1024]);
     assert!(png.len().div_ceil(4) as u64 > default_tpm);
     gateway
         .post(
@@ -847,10 +847,10 @@ async fn large_png_fits_default_tpm_and_context_upload_still_counts_bytes() {
     assert_eq!(audit.requests.len(), 2);
 
     let text_response = post(&gateway, RESPONSES, json!({"input": "x".repeat(png.len())})).await;
-    assert_eq!(text_response.status(), StatusCode::TOO_MANY_REQUESTS);
-    assert_eq!(text_response.headers()[header::RETRY_AFTER], "60");
+    assert_eq!(text_response.status(), StatusCode::BAD_REQUEST);
+    assert!(!text_response.headers().contains_key(header::RETRY_AFTER));
     let body: Value = text_response.json().await.unwrap();
-    assert_eq!(body["error"]["code"], "rate_limit_exceeded");
+    assert_eq!(body["error"]["code"], "local_tpm_limit_exceeded");
     let audit = gateway.mock.audit();
     assert_eq!(audit.uploads.len(), 2);
     assert_eq!(audit.requests.len(), 2);
@@ -861,7 +861,7 @@ async fn large_png_fits_default_tpm_and_context_upload_still_counts_bytes() {
 async fn tpm_reserves_2048_for_each_image_part() {
     let expected_tpm = 2 * 2048 + (EMPTY_TOOL_POLICY.len() as u64).div_ceil(4) + 1;
     for (budget, status) in [
-        (expected_tpm - 1, StatusCode::TOO_MANY_REQUESTS),
+        (expected_tpm - 1, StatusCode::BAD_REQUEST),
         (expected_tpm, StatusCode::OK),
     ] {
         let gateway = Gateway::configure(Scenario::Simple, "fixture-account", |config| {

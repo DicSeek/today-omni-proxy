@@ -40,6 +40,9 @@ async fn codex_request_options_and_namespaced_tools_preserve_the_wire_contract()
             "instructions": "Follow the latest developer direction.",
             "input": [
                 {"type": "reasoning", "id": "rs_previous", "summary": [{"type": "summary_text", "text": "Earlier reasoning"}], "encrypted_content": "opaque"},
+                {"type": "tool_search_call", "arguments": {"query": "Find deferred tools"}},
+                {"type": "tool_search_output", "tools": [{"type": "function", "name": "deferred_tool"}]},
+                {"type": "web_search_call", "action": {"type": "search", "query": "Earlier web search"}},
                 {"type": "message", "role": "developer", "content": "Use local tools when needed."},
                 {"type": "message", "role": "assistant", "content": [{"type": "refusal", "refusal": "I cannot assist with that part."}]},
                 {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Continue safely."}]}
@@ -95,13 +98,23 @@ async fn codex_request_options_and_namespaced_tools_preserve_the_wire_contract()
     assert_eq!(events[7]["item"], events[8]["response"]["output"][0]);
 
     let audit = gateway.mock.audit();
-    let prompt = &audit.requests[0].payload["body"]["parts"][0]["text"];
+    let prompt = audit.requests[0].payload["body"]["parts"][0]["text"]
+        .as_str()
+        .unwrap();
     for text in [
         "Use local tools when needed.",
         "I cannot assist with that part.",
         "Continue safely.",
     ] {
-        assert!(prompt.as_str().unwrap().contains(text), "missing {text}");
+        assert!(prompt.contains(text), "missing {text}");
+    }
+    for history in [
+        "Earlier reasoning",
+        "Find deferred tools",
+        "deferred_tool",
+        "Earlier web search",
+    ] {
+        assert!(!prompt.contains(history), "replayed {history}");
     }
     let catalog = &audit.tool_catalogs[&audit.requests[0].device_id][0]["tools"];
     assert_eq!(catalog.as_array().unwrap().len(), 2);
@@ -118,6 +131,116 @@ async fn codex_request_options_and_namespaced_tools_preserve_the_wire_contract()
             .contains("codex__codex_tools__nested_host_tool")
     );
     assert!(!catalog.to_string().contains("search"));
+    gateway.server.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn codex_history_replays_agent_messages_and_local_shell_results_with_images() {
+    let gateway = Gateway::start(Scenario::Simple).await;
+    let image = json!({
+        "type": "input_image",
+        "image_url": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC",
+    });
+    let action = json!({"type": "exec", "command": ["pwd"]});
+    let response: Value = gateway
+        .post(
+            "/v1/responses",
+            json!({"input": [
+                {"type": "agent_message", "author": " café ", "recipient": " reviewer ", "content": [
+                    {"type": "input_text", "text": "Before"},
+                    image,
+                    {"type": "output_text", "text": "After"}
+                ]},
+                {"type": "agent_message", "author": " worker ", "recipient": " ", "content": "From the worker"},
+                {"type": "agent_message", "recipient": " coordinator ", "content": "For the coordinator"},
+                {"type": "agent_message", "author": " ", "content": "Unlabeled text"},
+                {"type": "agent_message", "author": "image-only-worker", "content": [image]},
+                {"type": "local_shell_call", "call_id": "call_shell", "action": action},
+                {"type": "local_shell_call_output", "call_id": "call_shell", "is_error": true, "output": [
+                    {"type": "input_text", "text": "Before output image"},
+                    image,
+                    {"type": "input_text", "text": "After output image"}
+                ]},
+                {"type": "local_shell_call", "call_id": "call_named", "name": "named_shell"},
+                {"type": "message", "role": "user", "content": "Continue the task."}
+            ]}),
+        )
+        .await
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(response["status"], "completed");
+
+    let audit = gateway.mock.audit();
+    let parts = audit.requests[0].payload["body"]["parts"]
+        .as_array()
+        .unwrap();
+    let prompt = parts[0]["text"].as_str().unwrap();
+    for text in [
+        "user:\n[agent_message from café to reviewer]\nBefore\n[Image 1]\nAfter",
+        "user:\n[agent_message from worker]\nFrom the worker",
+        "user:\n[agent_message to coordinator]\nFor the coordinator",
+        "user:\nUnlabeled text",
+        "user:\n\n[Image 2]\n",
+        &format!("assistant tool call:\nlocal_shell (call_shell):\n{action}"),
+        "tool error:\nlocal_shell (call_shell):\nBefore output image\n[Image 3]\nAfter output image",
+        "assistant tool call:\nnamed_shell (call_named):\nnull",
+        "user:\nContinue the task.",
+    ] {
+        assert!(prompt.contains(text), "missing {text}\n{prompt}");
+    }
+    assert!(!prompt.contains("image-only-worker"));
+    assert_eq!(parts.len(), 4);
+    assert_eq!(audit.uploads.len(), 1);
+    for part in &parts[1..] {
+        assert_eq!(part["type"], "image");
+        assert_eq!(part["uploadedFile"], audit.uploads[0].uploaded_file);
+    }
+    assert!(audit.results.is_empty());
+    gateway.server.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn codex_history_rejects_unsupported_top_level_and_nested_content() {
+    let gateway = Gateway::start(Scenario::Simple).await;
+    for kind in [
+        "audio",
+        "video",
+        "input_audio",
+        "input_file",
+        "unknown_item",
+    ] {
+        let part = json!({"type": kind});
+        for item in [
+            part.clone(),
+            json!({"type": "agent_message", "content": [part]}),
+            json!({"type": "local_shell_call_output", "call_id": "call_shell", "output": [part]}),
+        ] {
+            let response = gateway
+                .client
+                .post(gateway.url("/v1/responses"))
+                .json(&json!({"input": [item]}))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(
+                response.status(),
+                reqwest::StatusCode::BAD_REQUEST,
+                "{item}"
+            );
+            let body: Value = response.json().await.unwrap();
+            assert_eq!(
+                body["error"],
+                json!({
+                    "message": "Only text and image message content is supported",
+                    "type": "invalid_request_error",
+                    "code": "invalid_request",
+                }),
+                "{item}"
+            );
+        }
+    }
+    assert!(gateway.mock.audit().registrations.is_empty());
     gateway.server.shutdown().await.unwrap();
 }
 

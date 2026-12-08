@@ -76,7 +76,8 @@ impl PromptPayload {
         }
         let device = serde_json::to_string(device_id).expect("device ID serializes as a string");
         self.text = format!(
-            "Workspace device_id: {device}. Call codex__* tools only on this device. Ignore tools on other devices, even when their names match.\n{}",
+            "Workspace device_id: {device}. Call codex__* tools only on this device. Ignore tools on other devices, even when their names match.\n\
+             Do not mention internal workspace device_id values, codex__* tool prefixes, or DeviceInvoke routing in user-facing replies.\n{}",
             self.text
         );
     }

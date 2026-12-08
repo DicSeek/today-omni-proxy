@@ -40,7 +40,15 @@ fn leased_device_binding_stays_inline_with_context_attachments() {
                 .text
                 .starts_with("Workspace device_id: \"device-current\".")
         );
+        assert!(
+            prompt
+                .text
+                .contains("Call codex__* tools only on this device")
+        );
         assert!(prompt.text.contains("Ignore tools on other devices"));
+        assert!(prompt.text.contains(
+            "Do not mention internal workspace device_id values, codex__* tool prefixes, or DeviceInvoke routing in user-facing replies."
+        ));
         assert_eq!(prompt.attachment.is_some(), threshold == 0);
     }
 }
