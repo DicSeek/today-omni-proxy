@@ -1,5 +1,39 @@
 # 更新日志
 
+## v1.0.0 — 2026-12-08
+
+首个经全面测试并验证可用的正式版本。
+
+### 多模态图片与工具多模态输出
+
+- `/v1/responses` 与 `/v1/chat/completions` 支持用户消息中的单图、多图及纯图输入（`image_url` / `input_image`，支持 `data:` Base64 与公开 `http(s)://` URL，按文件签名识别 PNG/JPEG/WebP/GIF）。
+- 远程图片拉取校验所有解析地址并直接连接，拒绝私网、回环、本地域名和带凭据 URL，禁用代理和重定向。
+- `function_call_output` 数组内容块支持文本（直传不二次 JSON 编码）与图片附件；并行混合工具输出保留图片顺序与调用关联，并将图片内容纳入工具幂等键。
+- 每轮新增图片校验在 SSE 开启前失败返回 HTTP 400（单图上限 20 MiB，单条/单轮上限 10 张、24 MiB）；冷启动与重建按历史窗口优先保留当前轮与最新历史图片（最多 10 张、24 MiB），省略项标记 `[Earlier image omitted]`；同账号 30 分钟内复用上传缓存，导入同名新账号自动失效缓存。
+
+### Codex 与 Responses 协议兼容加固
+
+- 完整支持 `tool_choice`（含 `auto` / `none` / `required` / 指定工具 / `allowed_tools` 按类型、命名空间和名称筛选，以及 `required` 重试），支持 Codex `namespace` 容器展开并在工具调用、续传、SSE 与 L2 重建中保留 `namespace` 字段。
+- 保留 assistant `refusal` 历史文本；显式拒绝不支持的 MCP 工具（`type: "mcp"` 返回 HTTP 400）；`compaction` 项仅在未重建的活跃会话中放行，冷启动或重建后返回 HTTP 400 并避免将密文作为普通文本发送。
+- 强化流式失败终端帧与已输出内容的一致性、`is_done` 收敛条件以及有界历史指纹窗口；驱逐后全量回放仅提交新消息。
+- 新增 Codex CLI 端到端测试、Responses 线缆一致性测试与并行多模态工具输出测试，自动化测试套件增至 180 项。
+
+### WebSocket、限流与连接恢复
+
+- 解耦 WebSocket 限流并增加原子化批量 TPM 预留：并行工具结果精确扣减 TPM，超限时零发送且可安全重试；每个图片块按 2048 估算预留，区分本地 TPM 限流与上游 429。
+- 加固设备工具同步、绑定提示词与 `probe-tools` 默认参数；客户端在 L1 补帧或周期轮询期间断开时及时释放会话；WebSocket 写入器优先发送 pong 心跳与出站消息。
+
+### 安全与工程规范
+
+- 扩展凭据脱敏逻辑，在 HTTP 鉴权、消息错误和 WebSocket 错误事件中覆盖未标注标签及 URL 百分号编码形式的已知短凭据。
+- 加固 `SecretStore` 跨进程文件锁释放校验，避免过期锁句柄误删新持有者的锁。
+- 明确声明最低 Rust 工具链版本 `rust-version = "1.89"`（Edition 2024），更新 README 能力支持矩阵。
+- 包版本号与 GitHub Release 统一为 1.0.0。
+
+### 发布平台
+
+- Windows x86_64：独立 EXE、包含说明和许可证的 ZIP、SHA256SUMS.txt。
+
 ## v0.3.0 — 2026-12-07
 
 ### 出站流量控制与止损
