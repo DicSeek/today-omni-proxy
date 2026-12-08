@@ -1,5 +1,29 @@
 # 更新日志
 
+## v1.0.1 — 2026-12-08
+
+针对真实 Codex CLI 长会话、`/compact` 压缩与多轮工具调用场景的兼容性与体验修复版本。
+
+### Codex Responses 历史项兼容扩展
+
+- `/v1/responses` 的 `input[]` 历史解析新增兼容真实 Codex 会话中的 `tool_search_call`、`tool_search_output`、`web_search_call`、`agent_message`（保留 `author`/`recipient` 标签与图片偏移校正）以及 `local_shell_call` / `local_shell_call_output`，解决跨模型续聊或执行 `/compact` 时因历史项触发 `HTTP 400: Only text and image message content is supported` 的问题。
+- 音视频及其他不支持的媒体内容块（包括嵌套在 `agent_message` 与 `local_shell_call_output` 中的不支持块）仍严格返回 HTTP 400。
+
+### 本地 TPM 预算与超限错误处理优化
+
+- 将默认 `UPSTREAM_TPM` 从 `600000` 提升至 `2000000`，更贴合 Codex 长上下文、看图重建与 `/compact` 场景的保守字节估算需求。
+- 区分「单次请求预估超限」与「1 分钟滑窗暂时用满」：单次请求预估 token 数直接超过 `UPSTREAM_TPM` 上限时，不再扣减滑窗并返回不可重试的 `HTTP 400`（`invalid_request_error` / `local_tpm_limit_exceeded`，不附带 `Retry-After`，提示执行 `/compact` 或调大 `TODAY_GW_UPSTREAM_TPM` / `TODAY_UPSTREAM_TPM`），避免 Codex 陷入反复重连死循环；滑窗余量暂时不足时保持返回 `HTTP 429` 与 `Retry-After`。
+
+### 设备绑定提示词与文档完善
+
+- 在设备绑定提示词中增加约束，要求模型不在面向用户的最终回复中暴露内部 `device_id`、`codex__*` 工具前缀及 `DeviceInvoke` 路由细节。
+- 更新 `README.md` 能力支持矩阵、Codex 接入说明（强调中转场景保持原生 `/v1/responses` 透传而非 `Responses → Chat`）、默认 TPM 文档与 `local_tpm_limit_exceeded` 排障说明。
+- 新增历史项兼容、TPM 400/429 区分与提示词隐藏约束的单元及集成回归测试，包版本号与 GitHub Release 统一为 `1.0.1`。
+
+### 发布平台
+
+- Windows x86_64：独立 EXE、包含说明和许可证的 ZIP、SHA256SUMS.txt。
+
 ## v1.0.0 — 2026-12-08
 
 首个经全面测试并验证可用的正式版本。

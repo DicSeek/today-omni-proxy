@@ -75,7 +75,7 @@ today-gw serve --host 127.0.0.1 --port 8787 --data-dir '<数据目录>'
 | `POST /v1/responses`（流式 SSE / 非流式） | 已支持 | 连续 `sequence_number`、`reasoning` 摘要、多轮与并行工具调用、`custom`（`apply_patch`）、断线重建；支持 `function_call_output` 文本与图片内容块 |
 | `tool_choice`（含 `allowed_tools`） | 已支持 | `auto` / `none` / `required` / 指定工具 / `allowed_tools` 按工具类型、命名空间和名称筛选；Codex `namespace` 容器会展开并保留在工具调用项中 |
 | MCP 工具 | 不支持 | 请求包含 `type: "mcp"` 时在上游执行前返回 HTTP 400；Today 网关没有 MCP 客户端执行器 |
-| Responses 历史 `reasoning` / `refusal` / `compaction` 项 | 部分支持 | assistant `refusal` 文本保留在历史中；`reasoning` 项忽略；`compaction` 仅在仍连接且未重建的 Today 会话中接受，冷启动或会话重建后返回 HTTP 400 并要求发送普通完整历史 |
+| Responses 历史项（`reasoning` / `refusal` / `compaction` / `tool_search_*` / `web_search_call` / `agent_message` / `local_shell_*`） | 已兼容 | assistant `refusal` 与 `agent_message`（含 `author`/`recipient` 与图片）保留在历史中；`local_shell_call` / `local_shell_call_output` 纳入历史工具轨迹；`reasoning`、`tool_search_call`、`tool_search_output`、`web_search_call` 安全忽略以支持 `/compact` 及跨模型续聊；`compaction` 仅在仍连接且未重建的活跃会话中接受，冷启动或重建后返回 HTTP 400 并要求发送普通完整历史 |
 | `store` / `reasoning.effort` / `reasoning.summary` / `text.format` / `truncation` / `include` / `service_tier` | 接收但不映射 | Today 上游没有对应控制项；推理内容与格式由 Today 返回 |
 | `POST /v1/chat/completions`（流式 / 非流式） | 已支持 | 归一化到同一 `TodaySessionActor` 引擎，支持工具调用与 `reasoning_content` |
 | `GET /v1/models` | 已支持 | 汇总内置别名与账号池已探测模型 |
@@ -117,6 +117,8 @@ codex -c model_provider=today -c model=deepseek-v4.1-flash
 
 内置别名还包括 `minimax-m31-flash` 和 `glm-5.3`。Chat Completions 客户端可使用同一个 `/v1` 基地址。
 
+> 若通过本地路由/中转面板接入本网关，请将上游协议保持为原生 **OpenAI Responses（`/v1/responses` 透传）**，不要将其降级转换为 `Responses → Chat`（`/v1/chat/completions`），以免丢失 `previous_response_id` 精确会话路由、原生 `apply_patch` 与历史项兼容能力。
+
 ## 环境变量速查
 
 下表以 `TODAY_GW_` 为前缀。也接受相同后缀的 `TODAY_` 变量。两者同时设置时优先读取 `TODAY_GW_`。`serve` 的显式参数覆盖对应环境值。
@@ -149,7 +151,7 @@ codex -c model_provider=today -c model=deepseek-v4.1-flash
 
 代理采用显式配置且失败关闭。HTTP 与 WebSocket 共用同一账号路由，账号 Cookie Jar 按标签隔离。网关保持正常 TLS 校验，不模拟浏览器 TLS 指纹。
 
-工具请求的提示会明确绑定当前会话租用的 `device_id`，新设备及旧槽位升级注册时使用带唯一机器 ID 后缀的设备名。设备注册默认使用本机平台（例如 Windows 上的 `windows-connector` / `windows`）。用 `probe-tools --json` 验证完整工具往返后再判断是否需要平台兼容配置。
+工具请求的提示会明确绑定当前会话租用的 `device_id`（并约束模型不在面向用户的回复中暴露内部 `device_id`、`codex__*` 工具前缀或 `DeviceInvoke` 路由细节），新设备及旧槽位升级注册时使用带唯一机器 ID 后缀的设备名。设备注册默认使用本机平台（例如 Windows 上的 `windows-connector` / `windows`）。用 `probe-tools --json` 验证完整工具往返后再判断是否需要平台兼容配置。
 
 空工具请求（包括 `tools: []`、`tool_choice: "none"`）不会向设备写入空目录，因此不会清掉该槽位先前注册的工作区工具；本轮是否允许执行工具由本轮工具映射和提示约束。持久化的 `synced_hash` 仅用于选择槽位；每次新租约或 WebSocket 重连后，非空目录都会在 hello 成功后重新上传，仅在同一连接内复用已确认的同步结果。
 
@@ -163,6 +165,7 @@ codex -c model_provider=today -c model=deepseek-v4.1-flash
 | `x-today-recovery: l1_backfill` | 流中断线后，网关重新连接并通过消息历史补齐漏帧。非流式响应可在结束时写入恢复头。SSE 响应头发出后发生的恢复会继续投递 SSE 事件，响应头已固定。 |
 | `401 invalid_api_key` | 核对 Codex 配置的 `env_key`、客户端进程的环境变量和网关密钥。 |
 | `auth_expired` 或账号不可用 | 用原标签重新登录或导入 Cookie，然后查看 `status --refresh-quota`。`accounts.json` 支持跨进程文件锁合并，网关运行时重新导入的账号会自动热加载生效。 |
-| 配额不足或冷却 | 用 `status --refresh-quota --json` 检查额度进度、重置时间与账号状态。 |
+| `400 local_tpm_limit_exceeded` | 单个请求的预估 token 数超过本地 `UPSTREAM_TPM` 上限（默认 `2000000`），网关返回不可重试的 HTTP 400 以避免客户端无限重连。在 Codex 中执行 `/compact` 精简上下文，或调大 `TODAY_GW_UPSTREAM_TPM` / `TODAY_UPSTREAM_TPM` 后重启网关。 |
+| 配额不足或冷却 | 用 `status --refresh-quota --json` 检查额度进度、重置时间与账号状态；若是本地 1 分钟滑窗 TPM 暂满导致的 `429 rate_limit_exceeded`，按 `Retry-After` 等待或调大 `UPSTREAM_TPM`。 |
 | 工具无回调或超时 | 运行 `probe-tools --account <标签> --model <模型> --timeout-sec 10 --json`，按报告中的失败阶段检查 JWT、设备注册、WebSocket 或工具结果回传。 |
 | 流式请求失败 | 检查 Responses 的 `response.failed` 或 Chat SSE 中的 `error`。`/health` 可确认网关及账号池状态。 |
