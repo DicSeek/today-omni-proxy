@@ -4,7 +4,7 @@ use serde::Serialize;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
-use super::types::{NormalizedTool, ToolCallItem, ToolChoiceSpec, ToolKind};
+use super::types::{NormalizedTool, ToolCallItem, ToolChoiceSpec, ToolKind, ToolReference};
 
 pub const DESCRIPTION_PREFIX: &str = "[Local Codex Workspace Tool] ";
 const NAMESPACE: &str = "codex__";
@@ -27,8 +27,8 @@ pub struct ToolMapper {
     pub tools: Vec<TodayTool>,
     pub tools_hash: String,
     pub allow_cloud_web_search: bool,
-    names: BTreeMap<String, String>,
-    originals: BTreeMap<String, (String, ToolKind)>,
+    names: BTreeMap<(Option<String>, String), String>,
+    originals: BTreeMap<String, (String, Option<String>, ToolKind)>,
 }
 
 #[derive(Debug, Eq, PartialEq, thiserror::Error)]
@@ -49,7 +49,10 @@ impl ToolMapper {
     ) -> Result<Self, ToolMapError> {
         let allowed = |tool: &NormalizedTool| match choice {
             ToolChoiceSpec::None => false,
-            ToolChoiceSpec::Named(name) => name == &tool.name,
+            ToolChoiceSpec::Named(reference) => reference_matches(reference, tool),
+            ToolChoiceSpec::Allowed { tools, .. } => tools
+                .iter()
+                .any(|reference| reference_matches(reference, tool)),
             _ => true,
         };
         let allow_cloud_web_search = allow_cloud_web_search
@@ -58,25 +61,29 @@ impl ToolMapper {
                 .any(|tool| tool.kind == ToolKind::WebSearch && allowed(tool));
         let mut local = BTreeMap::new();
         for tool in tools.iter().filter(|tool| tool.kind != ToolKind::WebSearch) {
-            if local.insert(tool.name.as_str(), tool).is_some() {
+            let key = (tool.namespace.clone(), tool.name.clone());
+            if local.insert(key, tool).is_some() {
                 return Err(ToolMapError::DuplicateTool);
             }
         }
 
         let mut counts = BTreeMap::new();
-        for name in local.keys() {
-            *counts.entry(safe_name(name)).or_insert(0) += 1;
+        for (namespace, name) in local.keys() {
+            *counts
+                .entry(safe_name(&tool_slug(namespace.as_deref(), name)))
+                .or_insert(0) += 1;
         }
         let mut reserved: HashSet<_> = counts.keys().cloned().collect();
         let mut names = BTreeMap::new();
         let mut originals = BTreeMap::new();
         let mut mapped = Vec::new();
-        for (name, tool) in local {
-            let base = safe_name(name);
+        for ((namespace, name), tool) in local {
+            let base = safe_name(&tool_slug(namespace.as_deref(), &name));
             let slug = if counts[&base] == 1 {
                 base
             } else {
-                let digest = hex::encode(Sha256::digest(name.as_bytes()));
+                let identity = tool_identity(namespace.as_deref(), &name);
+                let digest = hex::encode(Sha256::digest(identity.as_bytes()));
                 let stem = &base[..base.len().min(37)];
                 let mut candidate = format!("{stem}__{}", &digest[..12]);
                 let mut suffix = 0;
@@ -90,8 +97,11 @@ impl ToolMapper {
                 continue;
             }
             let capability_id = format!("{NAMESPACE}{slug}");
-            names.insert(name.to_owned(), capability_id.clone());
-            originals.insert(capability_id.clone(), (name.to_owned(), tool.kind));
+            names.insert((namespace.clone(), name.clone()), capability_id.clone());
+            originals.insert(
+                capability_id.clone(),
+                (name.clone(), namespace.clone(), tool.kind),
+            );
             mapped.push(TodayTool {
                 capability_id,
                 description: format!("{DESCRIPTION_PREFIX}{}", tool.description),
@@ -102,8 +112,12 @@ impl ToolMapper {
                 version: "1.0.0",
             });
         }
-        if matches!(choice, ToolChoiceSpec::Named(_) | ToolChoiceSpec::Required)
-            && mapped.is_empty()
+        if matches!(
+            choice,
+            ToolChoiceSpec::Named(_)
+                | ToolChoiceSpec::Required
+                | ToolChoiceSpec::Allowed { required: true, .. }
+        ) && mapped.is_empty()
             && !allow_cloud_web_search
         {
             return Err(ToolMapError::UnknownTool);
@@ -123,7 +137,13 @@ impl ToolMapper {
     }
 
     pub fn capability_id(&self, name: &str) -> Option<&str> {
-        self.names.get(name).map(String::as_str)
+        self.capability_id_in(None, name)
+    }
+
+    pub fn capability_id_in(&self, namespace: Option<&str>, name: &str) -> Option<&str> {
+        self.names
+            .get(&(namespace.map(str::to_owned), name.to_owned()))
+            .map(String::as_str)
     }
 
     pub fn tool_call(
@@ -132,7 +152,7 @@ impl ToolMapper {
         capability_id: &str,
         args: Value,
     ) -> Result<ToolCallItem, ToolMapError> {
-        let (name, kind) = self
+        let (name, namespace, kind) = self
             .originals
             .get(capability_id)
             .ok_or(ToolMapError::UnknownTool)?;
@@ -155,9 +175,30 @@ impl ToolMapper {
         Ok(ToolCallItem {
             call_id: call_id.into(),
             name: name.clone(),
+            namespace: namespace.clone(),
             kind: *kind,
             arguments,
         })
+    }
+}
+
+fn reference_matches(reference: &ToolReference, tool: &NormalizedTool) -> bool {
+    reference.kind == tool.kind
+        && reference.namespace == tool.namespace
+        && reference.name == tool.name
+}
+
+fn tool_slug(namespace: Option<&str>, name: &str) -> String {
+    match namespace {
+        Some(namespace) => format!("{namespace}__{name}"),
+        None => name.to_owned(),
+    }
+}
+
+fn tool_identity(namespace: Option<&str>, name: &str) -> String {
+    match namespace {
+        Some(namespace) => format!("{namespace}\0{name}"),
+        None => format!("\0{name}"),
     }
 }
 

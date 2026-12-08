@@ -271,6 +271,10 @@ pub enum WsEvent {
 }
 
 pub fn parse_ws_event(frame: &Value) -> Option<WsEvent> {
+    parse_ws_event_with_secrets(frame, &[])
+}
+
+fn parse_ws_event_with_secrets(frame: &Value, secrets: &[&str]) -> Option<WsEvent> {
     match frame["type"].as_str()? {
         "invocation.request" => {
             let data = frame
@@ -371,7 +375,7 @@ pub fn parse_ws_event(frame: &Value) -> Option<WsEvent> {
                 }
                 "chat.run_failed.v2" | "error" => Some(WsEvent::Failed {
                     scope,
-                    error: frame_error(data),
+                    error: frame_error(data, secrets),
                 }),
                 _ => {
                     tracing::debug!(
@@ -386,7 +390,7 @@ pub fn parse_ws_event(frame: &Value) -> Option<WsEvent> {
             if other == "error" {
                 return Some(WsEvent::Failed {
                     scope: EventScope::from_value(frame),
-                    error: frame_error(frame),
+                    error: frame_error(frame, secrets),
                 });
             }
             None
@@ -394,7 +398,7 @@ pub fn parse_ws_event(frame: &Value) -> Option<WsEvent> {
     }
 }
 
-fn frame_error(frame: &Value) -> TodayHttpError {
+fn frame_error(frame: &Value, secrets: &[&str]) -> TodayHttpError {
     let data = frame
         .get("payload")
         .or_else(|| frame.get("data"))
@@ -404,7 +408,7 @@ fn frame_error(frame: &Value) -> TodayHttpError {
         HttpErrorKind::HttpStatus,
         &format!(
             "Today WebSocket rejected request: {}",
-            redact_text(&root.to_string())
+            crate::security::redact::redact_status_text(&root.to_string(), secrets.iter().copied())
                 .chars()
                 .take(512)
                 .collect::<String>()
@@ -521,7 +525,16 @@ fn queue_event_receipt(frame: &Value, receipts: &mpsc::Sender<Value>) {
     }
 }
 
+#[cfg(test)]
 fn emit_ws_frame(frame: &Value, event_tx: &mpsc::UnboundedSender<WsEvent>) -> bool {
+    emit_ws_frame_with_secrets(frame, event_tx, &[])
+}
+
+fn emit_ws_frame_with_secrets(
+    frame: &Value,
+    event_tx: &mpsc::UnboundedSender<WsEvent>,
+    secrets: &[&str],
+) -> bool {
     if frame["type"].as_str() == Some("event.push")
         && event_push_kind(frame) == Some("chat.presentation.updated.v1")
     {
@@ -561,7 +574,7 @@ fn emit_ws_frame(frame: &Value, event_tx: &mpsc::UnboundedSender<WsEvent>) -> bo
         }
         return event_tx.send(WsEvent::Presentation(scope)).is_ok();
     }
-    let Some(event) = parse_ws_event(frame) else {
+    let Some(event) = parse_ws_event_with_secrets(frame, secrets) else {
         return true;
     };
     event_tx.send(event).is_ok()
@@ -793,15 +806,17 @@ impl TodayWsClient {
                     if let Ok(frame) = serde_json::from_str::<Value>(&text) {
                         if frame["type"] == "cloud.hello_ack" {
                             if frame["success"] == false || frame["payload"]["success"] == false {
-                                return Err(frame_error(&frame));
+                                return Err(frame_error(&frame, &[jwt]));
                             }
                             break;
                         }
-                        if let Some(WsEvent::Failed { error, .. }) = parse_ws_event(&frame) {
+                        if let Some(WsEvent::Failed { error, .. }) =
+                            parse_ws_event_with_secrets(&frame, &[jwt])
+                        {
                             return Err(error);
                         }
                         queue_event_receipt(&frame, &receipt_tx);
-                        let _ = emit_ws_frame(&frame, &event_tx);
+                        let _ = emit_ws_frame_with_secrets(&frame, &event_tx, &[jwt]);
                     }
                 }
                 Some(Ok(Message::Ping(_))) => {
@@ -825,6 +840,7 @@ impl TodayWsClient {
         let limit = Duration::from_millis(config.ws_connect_timeout_ms);
         let heartbeat_frame =
             text_frame(&json!({"type": "device.heartbeat", "deviceId": device_id}));
+        let jwt_secret = jwt.to_owned();
         let task = tokio::spawn(async move {
             let ticks = tokio::time::interval_at(Instant::now() + heartbeat, heartbeat);
             let writer = ws_writer(
@@ -850,7 +866,11 @@ impl TodayWsClient {
                             }
                             if let Ok(frame) = serde_json::from_str::<Value>(&text) {
                                 queue_event_receipt(&frame, &receipt_tx);
-                                if !emit_ws_frame(&frame, &event_tx) {
+                                if !emit_ws_frame_with_secrets(
+                                    &frame,
+                                    &event_tx,
+                                    &[jwt_secret.as_str()],
+                                ) {
                                     return;
                                 }
                             }
@@ -1265,6 +1285,26 @@ mod tests {
             WsEvent::Failed { error, .. } => {
                 assert_eq!(error.status, Some(reqwest::StatusCode::TOO_MANY_REQUESTS));
                 assert_eq!(error.retry_after, Some(Duration::from_secs(12)));
+            }
+            _ => panic!("expected a typed WS failure"),
+        }
+    }
+
+    #[test]
+    fn ws_error_event_redacts_known_unlabeled_short_credentials() {
+        let secret = "short%cookie";
+        let event = parse_ws_event_with_secrets(
+            &json!({
+                "type": "error",
+                "error": {"code": "AUTH_ERR", "message": format!("rejected {secret}")}
+            }),
+            &[secret],
+        )
+        .unwrap();
+        match event {
+            WsEvent::Failed { error, .. } => {
+                assert!(!error.to_string().contains(secret));
+                assert!(error.to_string().contains("[REDACTED]"));
             }
             _ => panic!("expected a typed WS failure"),
         }

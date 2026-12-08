@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 use crate::{
     bridge::{
         MessageImage, NormalizedMessage, NormalizedTool, NormalizedTurnRequest, RecoveryMode,
-        ToolCallItem, ToolChoiceSpec, ToolKind, ToolOutputItem, history_fingerprint,
+        ToolCallItem, ToolChoiceSpec, ToolKind, ToolOutputItem, ToolReference, history_fingerprint,
         media::{IMAGES_REQUIRE_V1, ImageError, MAX_IMAGES},
     },
     config::MsgApiVersion,
@@ -253,15 +253,20 @@ pub(super) fn message_parts<'a>(
                     .text
                     .push_str(part["text"].as_str().unwrap_or_default());
             }
+            Some("refusal") if role == "assistant" && part["refusal"].is_string() => {
+                content
+                    .text
+                    .push_str(part["refusal"].as_str().unwrap_or_default());
+            }
             Some(kind @ ("image_url" | "input_image")) => {
                 if matches!(role, "system" | "developer") {
                     return Err(ApiError::invalid(
                         "System and developer messages cannot contain images",
                     ));
                 }
-                if role != "user" {
+                if !matches!(role, "user" | "tool result") {
                     return Err(ApiError::invalid(
-                        "Image content is only supported in user messages",
+                        "Image content is only supported in user messages and tool results",
                     ));
                 }
                 if content.images.len() == MAX_IMAGES {
@@ -289,6 +294,19 @@ pub(super) fn message_parts<'a>(
     Ok(content)
 }
 
+pub(super) fn tool_output_content(value: &Value) -> Result<(Value, Vec<MessageImage>), ApiError> {
+    let Value::Array(parts) = value else {
+        return Ok((value.clone(), Vec::new()));
+    };
+    let content = message_parts("tool result", parts)?;
+    let images: Vec<MessageImage> = content
+        .images
+        .into_iter()
+        .map(|(source, offset)| MessageImage::reference(source, offset))
+        .collect();
+    Ok((Value::String(content.text), images))
+}
+
 pub(super) fn field<'a>(value: &'a Value, key: &str) -> Result<&'a str, ApiError> {
     value[key]
         .as_str()
@@ -311,33 +329,71 @@ pub(super) fn tool_kind(value: &Value) -> Result<ToolKind, ApiError> {
     }
 }
 
+fn normalized_tool_name(value: &Value, kind: ToolKind) -> Result<String, ApiError> {
+    match kind {
+        ToolKind::LocalShell => Ok(value["name"].as_str().unwrap_or("local_shell").into()),
+        ToolKind::WebSearch => Ok(value["name"].as_str().unwrap_or("web_search").into()),
+        _ => Ok(field(value, "name")?.into()),
+    }
+}
+
 pub(super) fn normalize_tools(
     values: &[Value],
     nested: bool,
 ) -> Result<Vec<NormalizedTool>, ApiError> {
-    values
-        .iter()
-        .map(|value| {
-            let kind = tool_kind(value)?;
-            let tool = match kind {
-                ToolKind::Function if nested => &value["function"],
-                ToolKind::Custom if nested => &value["custom"],
-                _ => value,
-            };
-            let name = match kind {
-                ToolKind::LocalShell => tool["name"].as_str().unwrap_or("local_shell"),
-                ToolKind::WebSearch => tool["name"].as_str().unwrap_or("web_search"),
-                _ => field(tool, "name")?,
-            };
-            Ok(NormalizedTool {
-                name: name.into(),
-                kind,
-                description: tool["description"].as_str().unwrap_or_default().into(),
-                parameters: tool["parameters"].clone(),
-                format: tool.get("format").cloned(),
-            })
-        })
-        .collect()
+    let mut tools = Vec::new();
+    for value in values {
+        append_normalized_tool(value, nested, None, &mut tools)?;
+    }
+    Ok(tools)
+}
+
+fn append_normalized_tool(
+    value: &Value,
+    nested: bool,
+    namespace: Option<&str>,
+    tools: &mut Vec<NormalizedTool>,
+) -> Result<(), ApiError> {
+    match value["type"].as_str() {
+        Some("namespace") => {
+            let namespace = field(value, "name")?;
+            let nested_tools = value["tools"]
+                .as_array()
+                .ok_or_else(|| ApiError::invalid("Namespace tools must be an array"))?;
+            for nested_tool in nested_tools {
+                append_normalized_tool(nested_tool, false, Some(namespace), tools)?;
+            }
+            return Ok(());
+        }
+        Some("mcp") => {
+            return Err(ApiError::invalid(
+                "MCP tools are not supported by this gateway",
+            ));
+        }
+        _ => {}
+    }
+
+    let kind = if namespace.is_some() && value["type"].is_null() {
+        ToolKind::Function
+    } else {
+        tool_kind(value)?
+    };
+    let tool = match kind {
+        ToolKind::Function if nested => &value["function"],
+        ToolKind::Custom if nested => &value["custom"],
+        _ => value,
+    };
+    tools.push(NormalizedTool {
+        name: normalized_tool_name(tool, kind)?,
+        namespace: namespace
+            .map(str::to_owned)
+            .or_else(|| value["namespace"].as_str().map(str::to_owned)),
+        kind,
+        description: tool["description"].as_str().unwrap_or_default().into(),
+        parameters: tool["parameters"].clone(),
+        format: tool.get("format").cloned(),
+    });
+    Ok(())
 }
 
 pub(super) fn tool_choice(
@@ -354,22 +410,102 @@ pub(super) fn tool_choice(
             _ => Err(ApiError::invalid("Invalid tool_choice")),
         },
         Value::Object(_) => {
+            if value["type"] == "allowed_tools" {
+                let required = match value["mode"].as_str() {
+                    Some("auto") => false,
+                    Some("required") => true,
+                    _ => return Err(ApiError::invalid("Invalid allowed_tools mode")),
+                };
+                let allowed = value["tools"]
+                    .as_array()
+                    .ok_or_else(|| ApiError::invalid("allowed_tools requires a tools array"))?;
+                let mut allowed_tools = Vec::with_capacity(allowed.len());
+                for entry in allowed {
+                    append_allowed_tool(entry, None, tools, &mut allowed_tools)?;
+                }
+                return Ok(ToolChoiceSpec::Allowed {
+                    tools: allowed_tools,
+                    required,
+                });
+            }
+            if value["type"] == "mcp" {
+                return Err(ApiError::invalid(
+                    "MCP tools are not supported by this gateway",
+                ));
+            }
             let kind = tool_kind(value)?;
             let name = if nested {
                 field(&value[field(value, "type")?], "name")?
             } else {
                 field(value, "name")?
             };
-            if !tools
-                .iter()
-                .any(|tool| tool.name == name && tool.kind == kind)
-            {
+            let reference = ToolReference {
+                kind,
+                namespace: value["namespace"].as_str().map(str::to_owned),
+                name: name.into(),
+            };
+            if !tools.iter().any(|tool| {
+                tool.name == reference.name
+                    && tool.kind == reference.kind
+                    && tool.namespace == reference.namespace
+            }) {
                 return Err(ApiError::invalid("The requested tool is absent from tools"));
             }
-            Ok(ToolChoiceSpec::Named(name.into()))
+            Ok(ToolChoiceSpec::Named(reference))
         }
         _ => Err(ApiError::invalid("Invalid tool_choice")),
     }
+}
+
+fn append_allowed_tool(
+    value: &Value,
+    namespace: Option<&str>,
+    available: &[NormalizedTool],
+    allowed: &mut Vec<ToolReference>,
+) -> Result<(), ApiError> {
+    match value["type"].as_str() {
+        Some("namespace") => {
+            let namespace = field(value, "name")?;
+            let nested_tools = value["tools"]
+                .as_array()
+                .ok_or_else(|| ApiError::invalid("Namespace tools must be an array"))?;
+            for nested_tool in nested_tools {
+                append_allowed_tool(nested_tool, Some(namespace), available, allowed)?;
+            }
+            return Ok(());
+        }
+        Some("mcp") => {
+            return Err(ApiError::invalid(
+                "MCP tools are not supported by this gateway",
+            ));
+        }
+        _ => {}
+    }
+    let kind = if namespace.is_some() && value["type"].is_null() {
+        ToolKind::Function
+    } else {
+        tool_kind(value)?
+    };
+    let name = normalized_tool_name(value, kind)?;
+    let namespace = namespace
+        .map(str::to_owned)
+        .or_else(|| value["namespace"].as_str().map(str::to_owned));
+    let reference = ToolReference {
+        kind,
+        namespace,
+        name,
+    };
+    if !available.iter().any(|tool| {
+        tool.kind == reference.kind
+            && tool.namespace == reference.namespace
+            && tool.name == reference.name
+    }) {
+        return Err(ApiError::invalid("An allowed tool is absent from tools"));
+    }
+    if !allowed.contains(&reference) {
+        allowed.push(reference);
+    }
+    Ok(())
 }
 
 pub(super) fn tool_arguments(call: &ToolCallItem) -> String {
@@ -397,9 +533,11 @@ pub(super) async fn dispatch(
     msg_api_version: MsgApiVersion,
 ) -> Result<TurnSubscription, ApiError> {
     if msg_api_version == MsgApiVersion::V3
-        && input
-            .iter()
-            .any(|item| matches!(item, InputItem::Message(message) if !message.images.is_empty()))
+        && input.iter().any(|item| match item {
+            InputItem::Message(message) => !message.images.is_empty(),
+            InputItem::Output(output) => !output.images.is_empty(),
+            InputItem::Call(_) => false,
+        })
     {
         return Err(ApiError::invalid(IMAGES_REQUIRE_V1));
     }
@@ -463,11 +601,16 @@ pub(super) async fn dispatch(
             }
             _ if first_current.is_some() => {}
             InputItem::Call(call) => {
+                let name = call
+                    .namespace
+                    .as_deref()
+                    .map(|namespace| format!("{namespace}.{}", call.name))
+                    .unwrap_or_else(|| call.name.clone());
                 request.messages.push(NormalizedMessage::new(
                     "assistant tool call",
-                    format!("{} ({}):\n{}", call.name, call.call_id, call.arguments),
+                    format!("{name} ({}):\n{}", call.call_id, call.arguments),
                 ));
-                call_names.insert(call.call_id, call.name);
+                call_names.insert(call.call_id, name);
             }
             InputItem::Output(output) => {
                 let name = call_names
@@ -478,14 +621,22 @@ pub(super) async fn dispatch(
                     Value::String(text) => text,
                     value => value.to_string(),
                 };
-                request.messages.push(NormalizedMessage::new(
+                let prefix = format!("{name} ({}):\n", output.call_id);
+                let mut message = NormalizedMessage::new(
                     if output.is_error {
                         "tool error"
                     } else {
                         "tool result"
                     },
-                    format!("{name} ({}):\n{text}", output.call_id),
-                ));
+                    format!("{prefix}{text}"),
+                );
+                message.images = output.images;
+                for image in &mut message.images {
+                    image.text_offset = Some(
+                        prefix.len() + image.text_offset.unwrap_or(text.len()).min(text.len()),
+                    );
+                }
+                request.messages.push(message);
             }
         }
     }
@@ -495,6 +646,9 @@ pub(super) async fn dispatch(
         .map_err(|error| match error {
             TurnDispatchError::Today(error) => error.into(),
             TurnDispatchError::InvalidImage(error) => ApiError::invalid(error.message()),
+            TurnDispatchError::CompactionContextUnavailable => ApiError::invalid(
+                "Compaction context is unavailable; resend the ordinary full conversation history",
+            ),
         })
 }
 

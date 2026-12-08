@@ -520,6 +520,7 @@ fn mapper(name: &str) -> ToolMapper {
     ToolMapper::new(
         &[NormalizedTool {
             name: name.into(),
+            namespace: None,
             description: String::new(),
             kind: ToolKind::Function,
             parameters: json!({"type": "object"}),

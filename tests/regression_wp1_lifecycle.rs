@@ -20,6 +20,7 @@ fn tool_request(tools: bool) -> NormalizedTurnRequest {
             vec![
                 NormalizedTool {
                     name: "exec_command".into(),
+                    namespace: None,
                     kind: ToolKind::Function,
                     description: "test".into(),
                     parameters: json!({"type": "object"}),
@@ -27,6 +28,7 @@ fn tool_request(tools: bool) -> NormalizedTurnRequest {
                 },
                 NormalizedTool {
                     name: "apply_patch".into(),
+                    namespace: None,
                     kind: ToolKind::Custom,
                     description: "test".into(),
                     parameters: Value::Null,
@@ -124,6 +126,7 @@ async fn f07_late_parallel_tool_call_is_exposed_not_rejected() {
         .map(|call| ToolOutputItem {
             call_id: call.call_id.clone(),
             output: json!({"ok": true}),
+            images: Vec::new(),
             is_error: false,
         })
         .collect();

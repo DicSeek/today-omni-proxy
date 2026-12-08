@@ -361,6 +361,489 @@ async fn named_tool_choice_only_registers_the_requested_tool() {
     assert_required_choice(json!({"type": "function", "name": "exec_command"}), 1).await;
 }
 
+#[tokio::test]
+async fn allowed_tools_choice_filters_and_requires_only_the_listed_tool() {
+    assert_required_choice(
+        json!({
+            "type": "allowed_tools",
+            "mode": "required",
+            "tools": [{"type": "function", "name": "exec_command"}]
+        }),
+        1,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn namespaced_tool_calls_preserve_namespace_through_continuation() {
+    let gateway = Gateway::start(Scenario::NamespacedToolCall).await;
+    let tool_definitions = json!([{
+        "type": "namespace",
+        "name": "multi_agent_v1",
+        "tools": [
+            {"type": "function", "name": "close_agent", "description": "Close an agent", "parameters": {"type": "object", "properties": {"agent_id": {"type": "string"}}}},
+            {"type": "function", "name": "resume_agent", "description": "Resume an agent", "parameters": {"type": "object", "properties": {"agent_id": {"type": "string"}}}}
+        ]
+    }]);
+    let first = gateway
+        .post(
+            PATH,
+            json!({
+                "model": "glm-5.3",
+                "input": "Close the idle agent.",
+                "tools": tool_definitions,
+                "tool_choice": {
+                    "type": "allowed_tools",
+                    "mode": "required",
+                    "tools": [{
+                        "type": "function",
+                        "name": "close_agent",
+                        "namespace": "multi_agent_v1"
+                    }]
+                },
+                "stream": false
+            }),
+        )
+        .await
+        .json::<Value>()
+        .await
+        .unwrap();
+    let call = first["output"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["type"] == "function_call")
+        .unwrap()
+        .clone();
+    assert_eq!(call["name"], "close_agent");
+    assert_eq!(call["namespace"], "multi_agent_v1");
+    assert_eq!(call["arguments"], r#"{"agent_id":"agent-1"}"#);
+
+    let response = gateway
+        .post(
+            PATH,
+            json!({
+                "model": "glm-5.3",
+                "previous_response_id": first["id"],
+                "tools": tool_definitions,
+                "tool_choice": {
+                    "type": "allowed_tools",
+                    "mode": "required",
+                    "tools": [{
+                        "type": "function",
+                        "name": "close_agent",
+                        "namespace": "multi_agent_v1"
+                    }]
+                },
+                "input": [
+                    call.clone(),
+                    {"type": "function_call_output", "call_id": call["call_id"], "output": "closed"}
+                ],
+                "stream": false
+            }),
+        )
+        .await
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(response["status"], "completed");
+    assert_eq!(
+        response["output"][0]["content"][0]["text"],
+        "Namespace result accepted."
+    );
+
+    let audit = gateway.mock.audit();
+    let catalog = &audit.tool_catalogs[&audit.requests[0].device_id][0]["tools"];
+    assert_eq!(catalog.as_array().unwrap().len(), 1);
+    assert_eq!(
+        catalog[0]["capabilityId"],
+        "codex__multi_agent_v1__close_agent"
+    );
+    gateway.server.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn mcp_tools_are_rejected_with_an_explicit_limitation() {
+    let gateway = Gateway::start(Scenario::Simple).await;
+    for body in [
+        json!({
+            "input": "Search the docs.",
+            "tools": [{"type": "mcp", "server_label": "docs", "name": "search"}]
+        }),
+        json!({
+            "input": "Search the docs.",
+            "tool_choice": {
+                "type": "allowed_tools",
+                "mode": "auto",
+                "tools": [{"type": "mcp", "server_label": "docs", "name": "search"}]
+            }
+        }),
+    ] {
+        let response = gateway
+            .client
+            .post(gateway.url(PATH))
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let error: Value = response.json().await.unwrap();
+        assert_eq!(
+            error["error"]["message"],
+            "MCP tools are not supported by this gateway"
+        );
+    }
+    assert!(gateway.mock.audit().requests.is_empty());
+    gateway.server.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn allowed_tools_builtin_uses_the_normalized_default_name() {
+    let gateway = Gateway::configure(Scenario::Simple, "fixture-account", |config| {
+        config.allow_cloud_web_search = true;
+    })
+    .await;
+    let response = gateway
+        .client
+        .post(gateway.url(PATH))
+        .json(&json!({
+            "input": "Search if useful.",
+            "tools": [{"type": "web_search_preview"}],
+            "tool_choice": {
+                "type": "allowed_tools",
+                "mode": "auto",
+                "tools": [{"type": "web_search_preview"}]
+            }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: Value = response.json().await.unwrap();
+    assert_eq!(body["status"], "completed");
+
+    let audit = gateway.mock.audit();
+    let prompt = audit.requests[0].payload["body"]["parts"][0]["text"]
+        .as_str()
+        .unwrap();
+    assert!(prompt.contains("Cloud web search is permitted"));
+    gateway.server.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn allowed_tools_keeps_kind_identity_for_same_named_local_and_builtin_tools() {
+    let gateway = Gateway::configure(Scenario::Simple, "fixture-account", |config| {
+        config.allow_cloud_web_search = true;
+    })
+    .await;
+    let local: Value = gateway
+        .post(
+            PATH,
+            json!({
+                "input": "Use only the function tool.",
+                "tools": [
+                    {"type": "function", "name": "web_search", "parameters": {"type": "object"}},
+                    {"type": "web_search_preview"}
+                ],
+                "tool_choice": {
+                    "type": "allowed_tools",
+                    "mode": "auto",
+                    "tools": [{"type": "function", "name": "web_search"}]
+                }
+            }),
+        )
+        .await
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(local["status"], "completed");
+    let audit = gateway.mock.audit();
+    let catalog = audit.tool_catalogs[&audit.requests[0].device_id]
+        .last()
+        .unwrap();
+    assert_eq!(catalog["tools"].as_array().unwrap().len(), 1);
+    assert_eq!(catalog["tools"][0]["capabilityId"], "codex__web_search");
+    let local_prompt = audit.requests[0].payload["body"]["parts"][0]["text"]
+        .as_str()
+        .unwrap();
+    assert!(local_prompt.contains("Do not use cloud built-in tools."));
+    assert!(!local_prompt.contains("Cloud web search is permitted"));
+    gateway.server.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn namespace_functions_are_flattened_into_the_today_tool_catalog() {
+    let gateway = Gateway::start(Scenario::Simple).await;
+    let mut declared = tools().as_array().unwrap().clone();
+    declared.push(json!({
+        "type": "namespace",
+        "name": "local_extensions",
+        "tools": [{"name": "nested_tool", "parameters": {"type": "object"}}]
+    }));
+    let response: Value = gateway
+        .post(
+            PATH,
+            json!({"model": "glm-5.3", "input": "Answer", "tools": declared}),
+        )
+        .await
+        .json()
+        .await
+        .unwrap();
+
+    assert_eq!(response["status"], "completed");
+    let audit = gateway.mock.audit();
+    let catalog = &audit.tool_catalogs[&audit.requests[0].device_id][0]["tools"];
+    assert_eq!(catalog.as_array().unwrap().len(), 3);
+    assert!(catalog.to_string().contains("codex__exec_command"));
+    assert!(catalog.to_string().contains("codex__apply_patch"));
+    assert!(
+        catalog
+            .to_string()
+            .contains("codex__local_extensions__nested_tool")
+    );
+    gateway.server.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn same_policy_tool_resume_rebuilds_with_new_steering_message() {
+    let gateway = Gateway::start(Scenario::ToolLoop).await;
+    let first: Value = gateway
+        .post(
+            PATH,
+            json!({
+                "model": "glm-5.3",
+                "input": "Inspect the workspace",
+                "tools": tools(),
+                "stream": false
+            }),
+        )
+        .await
+        .json()
+        .await
+        .unwrap();
+    let mut input = outputs(&first, "finished the inspection");
+    input.push(json!({
+        "type": "message",
+        "role": "user",
+        "content": "Steering: stop using tools and answer with this update."
+    }));
+
+    let resumed: Value = gateway
+        .post(
+            PATH,
+            json!({
+                "model": "glm-5.3",
+                "input": input,
+                "tools": tools(),
+                "stream": false,
+                "previous_response_id": first["id"]
+            }),
+        )
+        .await
+        .json()
+        .await
+        .unwrap();
+
+    assert_eq!(resumed["status"], "completed");
+    let audit = gateway.mock.audit();
+    assert_eq!(
+        audit.requests.len(),
+        2,
+        "steering must reach a new upstream prompt"
+    );
+    assert!(
+        audit.requests[1]
+            .payload
+            .to_string()
+            .contains("Steering: stop using tools"),
+        "the new user message was not sent to Today"
+    );
+    gateway.server.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn array_tool_output_text_is_forwarded_without_json_encoding() {
+    let gateway = Gateway::start(Scenario::ToolLoop).await;
+    let first: Value = gateway
+        .post(
+            PATH,
+            json!({"input": "Run a tool", "tools": tools(), "stream": false}),
+        )
+        .await
+        .json()
+        .await
+        .unwrap();
+    let mut input = outputs(&first, "custom tool result");
+    let function_output = input
+        .iter_mut()
+        .find(|item| item["type"] == "function_call_output")
+        .unwrap();
+    function_output["output"] = json!([
+        {"type": "input_text", "text": "plain tool output"},
+        {"type": "output_text", "text": " and continuation"}
+    ]);
+
+    let _: Value = gateway
+        .post(PATH, json!({"input": input, "stream": false}))
+        .await
+        .json()
+        .await
+        .unwrap();
+    let audit = gateway.mock.audit();
+    assert_eq!(
+        audit.results[0]["data"],
+        "plain tool output and continuation"
+    );
+    gateway.server.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn image_in_array_tool_output_is_uploaded_during_rebuild() {
+    let gateway = Gateway::start(Scenario::ToolLoop).await;
+    let first: Value = gateway
+        .post(
+            PATH,
+            json!({"input": "Inspect a screenshot", "tools": tools(), "stream": false}),
+        )
+        .await
+        .json()
+        .await
+        .unwrap();
+    let mut input = outputs(&first, "custom tool result");
+    let function_output = input
+        .iter_mut()
+        .find(|item| item["type"] == "function_call_output")
+        .unwrap();
+    function_output["output"] = json!([
+        {"type": "input_text", "text": "Screenshot contents"},
+        {"type": "input_image", "image_url": "data:image/png;base64,iVBORw0KGgo="}
+    ]);
+
+    let _: Value = gateway
+        .post(PATH, json!({"input": input, "stream": false}))
+        .await
+        .json()
+        .await
+        .unwrap();
+    let audit = gateway.mock.audit();
+    assert_eq!(
+        audit.requests.len(),
+        2,
+        "image tool output should rebuild the task"
+    );
+    assert_eq!(audit.uploads.len(), 1);
+    assert_eq!(audit.uploads[0].uploaded_file["type"], "image");
+    assert!(
+        audit.requests[1]
+            .payload
+            .to_string()
+            .contains("Screenshot contents")
+    );
+    gateway.server.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn compaction_requires_a_live_unrebuilt_session_and_never_sends_ciphertext_as_text() {
+    let cold = Gateway::start(Scenario::Simple).await;
+    let response = cold
+        .client
+        .post(cold.url(PATH))
+        .json(&json!({
+            "input": [
+                {"type": "compaction", "encrypted_content": "opaque-compaction-state"},
+                {"type": "message", "role": "user", "content": "Continue with the next task."}
+            ],
+                "prompt_cache_key": "cold-compaction-session",
+            "stream": false
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let error: Value = response.json().await.unwrap();
+    assert!(
+        error["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("resend the ordinary full conversation history")
+    );
+    assert_eq!(cold.manager.session_count(), 0);
+    assert!(cold.mock.audit().requests.is_empty());
+    cold.server.shutdown().await.unwrap();
+
+    let warm = Gateway::start(Scenario::Simple).await;
+    let cache_key = "warm-compaction-session";
+    let first: Value = warm
+        .post(
+            PATH,
+            json!({
+                "input": "Remember the private sentinel ORCHID-482.",
+                "prompt_cache_key": cache_key,
+                "stream": false
+            }),
+        )
+        .await
+        .json()
+        .await
+        .unwrap();
+    let next: Value = warm
+        .post(
+            PATH,
+            json!({
+                "previous_response_id": first["id"],
+                "prompt_cache_key": cache_key,
+                "input": [
+                    {"type": "compaction", "encrypted_content": "opaque-compaction-state"},
+                    {"type": "message", "role": "user", "content": "What sentinel should I remember?"}
+                ],
+                "stream": false
+            }),
+        )
+        .await
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(next["status"], "completed");
+    let audit = warm.mock.audit();
+    assert_eq!(audit.requests.len(), 2);
+    assert_eq!(audit.requests[0].payload["target"]["type"], "new_task");
+    assert!(audit.requests[1].payload["conversationId"].is_string());
+    assert_eq!(audit.ws_opened, 1);
+    let prompt = audit.requests[1].payload.to_string();
+    assert!(prompt.contains("What sentinel should I remember?"));
+    assert!(!prompt.contains("opaque-compaction-state"));
+    warm.server.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn assistant_refusal_content_is_preserved_in_history() {
+    let gateway = Gateway::start(Scenario::Simple).await;
+    let response: Value = gateway
+        .post(
+            PATH,
+            json!({
+                "input": [
+                    {"type": "message", "role": "assistant", "content": [{"type": "refusal", "refusal": "I cannot help with that request."}]},
+                    {"type": "message", "role": "user", "content": "Continue safely."}
+                ],
+                "stream": false
+            }),
+        )
+        .await
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(response["status"], "completed");
+    let audit = gateway.mock.audit();
+    assert!(
+        audit.requests[0]
+            .payload
+            .to_string()
+            .contains("I cannot help with that request.")
+    );
+    gateway.server.shutdown().await.unwrap();
+}
+
 async fn assert_required_choice(choice: Value, catalog_size: usize) {
     let gateway = Gateway::start(Scenario::Required).await;
     let response: Value = gateway
@@ -578,6 +1061,51 @@ async fn failed_stream_has_a_terminal_frame_and_redacts_upstream_diagnostics() {
     let response = &events.last().unwrap()["response"];
     assert_eq!(response["status"], "failed");
     assert_eq!(response["error"]["code"], "today_upstream_error");
+    gateway.server.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn partial_text_failure_keeps_terminal_response_consistent_with_streamed_items() {
+    let gateway = Gateway::start(Scenario::FailedAfterText).await;
+    let body = gateway
+        .post(
+            PATH,
+            json!({"input": "Fail after partial text", "stream": true}),
+        )
+        .await
+        .text()
+        .await
+        .unwrap();
+    let events: Vec<Value> = frames(&body)
+        .into_iter()
+        .enumerate()
+        .map(|(sequence, (name, data))| {
+            let event: Value = serde_json::from_str(data).unwrap();
+            assert_eq!(name, event["type"].as_str());
+            assert_eq!(event["sequence_number"], sequence);
+            event
+        })
+        .collect();
+    let done_items: Vec<_> = events
+        .iter()
+        .filter(|event| event["type"] == "response.output_item.done")
+        .map(|event| event["item"].clone())
+        .collect();
+    let failed = events.last().unwrap();
+    assert_eq!(failed["type"], "response.failed");
+    assert_eq!(failed["response"]["status"], "failed");
+    assert_eq!(failed["response"]["model"], events[0]["response"]["model"]);
+    assert_eq!(failed["response"]["output"], json!(done_items));
+    let partial_message = failed["response"]["output"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["type"] == "message")
+        .unwrap();
+    assert_eq!(
+        partial_message["content"][0]["text"],
+        "Partial answer before failure."
+    );
     gateway.server.shutdown().await.unwrap();
 }
 

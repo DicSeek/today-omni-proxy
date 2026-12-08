@@ -250,6 +250,79 @@ async fn l1_reconnects_and_backfills_only_the_interrupted_run() {
 }
 
 #[tokio::test]
+async fn disconnect_during_l1_backfill_releases_the_session_promptly() {
+    let mock = MockToday::start(Faults {
+        scenario: Scenario::StreamingDisconnect,
+        history_delay_ms: 1_000,
+        ..Faults::default()
+    })
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let manager = mock.manager(&mock.config(dir.path()));
+    MockToday::add_account(&manager, "disconnect", 3_600);
+    let mut turn = manager.dispatch_turn(request()).await.unwrap();
+    loop {
+        if matches!(event(&mut turn).await, ActorTurnEvent::TextDelta(_)) {
+            break;
+        }
+    }
+    wait_until(|| mock.audit().history_reads > 0).await;
+
+    drop(turn);
+    let cleanup = tokio::time::timeout(Duration::from_millis(250), async {
+        while manager.session_count() > 0 || manager.devices().leased_count("disconnect") > 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    assert!(
+        cleanup.is_ok(),
+        "client disconnect during backfill must cancel recovery and release its device lease"
+    );
+    manager.shutdown().await;
+}
+
+#[tokio::test]
+async fn disconnect_during_periodic_backfill_poll_releases_the_session_promptly() {
+    let mock = MockToday::start(Faults {
+        scenario: Scenario::StreamingDisconnect,
+        history_delay_ms: 1_000,
+        history_running_reads: 1,
+        ..Faults::default()
+    })
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let manager = mock.manager(&mock.config(dir.path()));
+    MockToday::add_account(&manager, "disconnect-poll", 3_600);
+    let mut turn = manager.dispatch_turn(request()).await.unwrap();
+    loop {
+        if matches!(event(&mut turn).await, ActorTurnEvent::TextDelta(_)) {
+            break;
+        }
+    }
+    tokio::time::timeout(Duration::from_secs(4), async {
+        while mock.audit().history_reads < 2 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the delayed periodic history read should begin");
+
+    drop(turn);
+    let cleanup = tokio::time::timeout(Duration::from_millis(250), async {
+        while manager.session_count() > 0 || manager.devices().leased_count("disconnect-poll") > 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    assert!(
+        cleanup.is_ok(),
+        "client disconnect during a later history poll must cancel it and release its device lease"
+    );
+    manager.shutdown().await;
+}
+
+#[tokio::test]
 async fn l2_replays_suspended_context_and_uploads_an_attachment() {
     let (mock, dir) = setup(Scenario::SuspendedDisconnect).await;
     let mut config = mock.config(dir.path());
@@ -308,6 +381,52 @@ async fn l2_replays_suspended_context_and_uploads_an_attachment() {
     );
     assert_eq!(audit.ws_opened, 2);
     assert!(audit.results.is_empty());
+}
+
+#[tokio::test]
+async fn l2_rebuild_preserves_namespaced_call_identity_in_history() {
+    let (mock, dir) = setup(Scenario::NamespacedSuspendedDisconnect).await;
+    let manager = mock.manager(&mock.config(dir.path()));
+    MockToday::add_account(&manager, "namespaced-rebuild", 3_600);
+
+    let mut request = request();
+    request.tools = vec![NormalizedTool {
+        name: "close_agent".into(),
+        namespace: Some("multi_agent_v1".into()),
+        kind: ToolKind::Function,
+        description: "Close an agent".into(),
+        parameters: json!({"type": "object", "properties": {"agent_id": {"type": "string"}}}),
+        format: None,
+    }];
+    let mut turn = manager.dispatch_turn(request).await.unwrap();
+    let calls = loop {
+        if let ActorTurnEvent::ToolCalls(calls) = event(&mut turn).await {
+            break calls;
+        }
+    };
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].namespace.as_deref(), Some("multi_agent_v1"));
+    drop(turn);
+    wait_until(|| mock.audit().ws_closed == 1).await;
+
+    let mut rebuilt = manager
+        .dispatch_turn(outputs(&calls, json!("agent closed")))
+        .await
+        .unwrap();
+    assert_eq!(rebuilt.recovery.borrow().mode, RecoveryMode::Rebuilt);
+    assert!(matches!(
+        event(&mut rebuilt).await,
+        ActorTurnEvent::TextDelta(text) if text == "Rebuilt answer."
+    ));
+
+    let prompt = mock.audit().requests[1].payload.to_string();
+    let qualified_call = format!("multi_agent_v1.close_agent ({}):", calls[0].call_id);
+    assert_eq!(
+        prompt.matches(&qualified_call).count(),
+        2,
+        "the rebuilt prompt must retain the namespace on both the call and its result"
+    );
+    manager.shutdown().await;
 }
 
 #[tokio::test]
@@ -472,6 +591,7 @@ fn request() -> NormalizedTurnRequest {
         tools: vec![
             NormalizedTool {
                 name: "exec_command".into(),
+                namespace: None,
                 kind: ToolKind::Function,
                 description: "Echo a message".into(),
                 parameters: json!({"properties": {"command": {"type": "array"}}}),
@@ -479,6 +599,7 @@ fn request() -> NormalizedTurnRequest {
             },
             NormalizedTool {
                 name: "apply_patch".into(),
+                namespace: None,
                 kind: ToolKind::Custom,
                 description: "Apply a patch".into(),
                 parameters: Value::Null,

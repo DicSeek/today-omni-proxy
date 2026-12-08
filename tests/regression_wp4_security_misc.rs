@@ -34,6 +34,7 @@ async fn f08_removing_account_during_inflight_tool_catalog_sync_does_not_panic()
     let mapper = ToolMapper::new(
         &[NormalizedTool {
             name: "exec_command".into(),
+            namespace: None,
             kind: ToolKind::Function,
             description: "test".into(),
             parameters: json!({"type": "object"}),

@@ -11,7 +11,10 @@ use crate::config::GatewayConfig;
 
 use super::{
     constants,
-    http_client::{HttpErrorKind, TodayHttpError, build_client, response_json, send, string_from},
+    http_client::{
+        HttpErrorKind, TodayHttpError, build_client, response_json_with_secrets, send_with_secrets,
+        string_from,
+    },
 };
 
 const COOKIE: &str = "better-auth.session_token";
@@ -90,15 +93,21 @@ impl TodayAuth {
         let operation = "send phone verification code";
         let normalized = normalize_phone_number(phone_number);
         self.control.reserve_otp(&normalized)?;
-        let response = send(
+        let response = send_with_secrets(
             self.request(constants::SEND_OTP)?
                 .json(&json!({"phoneNumber": normalized})),
             operation,
             &self.control,
+            &[normalized.as_str()],
         )
         .await?;
         if !response.status().is_success() {
-            return Err(TodayHttpError::from_response_with_detail(operation, response).await);
+            return Err(TodayHttpError::from_response_with_detail_and_secrets(
+                operation,
+                response,
+                &[normalized.as_str()],
+            )
+            .await);
         }
         Ok(())
     }
@@ -110,15 +119,21 @@ impl TodayAuth {
     ) -> Result<VerifiedCredentials, TodayHttpError> {
         let operation = "verify phone code";
         let normalized = normalize_phone_number(phone_number);
-        let response = send(
+        let response = send_with_secrets(
             self.request(constants::VERIFY_OTP)?
                 .json(&json!({"phoneNumber": normalized, "code": code.trim()})),
             operation,
             &self.control,
+            &[normalized.as_str(), code.trim()],
         )
         .await?;
         if !(response.status().is_success() || response.status().is_redirection()) {
-            return Err(TodayHttpError::from_response_with_detail(operation, response).await);
+            return Err(TodayHttpError::from_response_with_detail_and_secrets(
+                operation,
+                response,
+                &[normalized.as_str(), code.trim()],
+            )
+            .await);
         }
         let mut secure_cookie = None;
         let mut cookie = None;
@@ -166,18 +181,25 @@ impl TodayAuth {
         let mut cookie = header::HeaderValue::from_str(&format!("{name}={}", session.token))
             .map_err(|_| TodayHttpError::invalid(operation))?;
         cookie.set_sensitive(true);
-        let response = send(
+        let response = send_with_secrets(
             self.request(constants::TOKEN)?
                 .header(header::COOKIE, cookie)
                 .json(&json!({"audience": constants::TOKEN_AUDIENCE, "expiresIn": 3600})),
             operation,
             &self.control,
+            &[session.token.as_str()],
         )
         .await?;
         if !response.status().is_success() {
-            return Err(TodayHttpError::from_response_with_detail(operation, response).await);
+            return Err(TodayHttpError::from_response_with_detail_and_secrets(
+                operation,
+                response,
+                &[session.token.as_str()],
+            )
+            .await);
         }
-        let value = response_json(response, operation).await?;
+        let value =
+            response_json_with_secrets(response, operation, &[session.token.as_str()]).await?;
         let data = value.get("data").unwrap_or(&value);
         let token = string_from(data, &["token", "jwt", "accessToken"])
             .filter(|token| !token.is_empty())

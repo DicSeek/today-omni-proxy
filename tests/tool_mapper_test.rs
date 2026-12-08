@@ -1,12 +1,13 @@
 use serde_json::{Value, json};
 use today_codex_gateway::bridge::{
-    NormalizedTool, ToolChoiceSpec, ToolKind,
+    NormalizedTool, ToolChoiceSpec, ToolKind, ToolReference,
     tool_mapper::{DESCRIPTION_PREFIX, ToolMapError, ToolMapper, clean_schema},
 };
 
 fn tool(name: &str, kind: ToolKind, parameters: Value) -> NormalizedTool {
     NormalizedTool {
         name: name.into(),
+        namespace: None,
         kind,
         description: format!("Tool {name}"),
         parameters,
@@ -73,6 +74,45 @@ fn catalog_hash_and_collision_mapping_are_stable() {
 }
 
 #[test]
+fn allowed_tool_choice_preserves_kind_when_names_overlap_with_builtins() {
+    let function = tool("web_search", ToolKind::Function, json!({}));
+    let builtin = tool("web_search", ToolKind::WebSearch, Value::Null);
+
+    let function_only = ToolMapper::new(
+        &[function.clone(), builtin.clone()],
+        &ToolChoiceSpec::Allowed {
+            tools: vec![ToolReference {
+                kind: ToolKind::Function,
+                namespace: None,
+                name: "web_search".into(),
+            }],
+            required: false,
+        },
+        true,
+    )
+    .unwrap();
+    assert_eq!(function_only.tools.len(), 1);
+    assert_eq!(function_only.tools[0].capability_id, "codex__web_search");
+    assert!(!function_only.allow_cloud_web_search);
+
+    let builtin_only = ToolMapper::new(
+        &[function, builtin],
+        &ToolChoiceSpec::Allowed {
+            tools: vec![ToolReference {
+                kind: ToolKind::WebSearch,
+                namespace: None,
+                name: "web_search".into(),
+            }],
+            required: false,
+        },
+        true,
+    )
+    .unwrap();
+    assert!(builtin_only.tools.is_empty());
+    assert!(builtin_only.allow_cloud_web_search);
+}
+
+#[test]
 fn custom_patch_round_trips_byte_for_byte() {
     let mut patch = tool("apply_patch", ToolKind::Custom, Value::Null);
     patch.format = Some(json!({"type": "grammar", "definition": "start: PATCH"}));
@@ -110,18 +150,43 @@ fn tool_choice_local_shell_and_cloud_search_follow_policy() {
     assert!(!auto.allow_cloud_web_search);
     let none = ToolMapper::new(&tools, &ToolChoiceSpec::None, true).unwrap();
     assert!(none.tools.is_empty() && !none.allow_cloud_web_search);
-    let shell =
-        ToolMapper::new(&tools, &ToolChoiceSpec::Named("local_shell".into()), false).unwrap();
+    let shell = ToolMapper::new(
+        &tools,
+        &ToolChoiceSpec::Named(ToolReference {
+            kind: ToolKind::LocalShell,
+            namespace: None,
+            name: "local_shell".into(),
+        }),
+        false,
+    )
+    .unwrap();
     assert_eq!(
         shell.tools[0].input_schema["properties"]["command"]["items"]["type"],
         "string"
     );
-    let cloud = ToolMapper::new(&tools, &ToolChoiceSpec::Named("web_search".into()), true).unwrap();
+    let cloud = ToolMapper::new(
+        &tools,
+        &ToolChoiceSpec::Named(ToolReference {
+            kind: ToolKind::WebSearch,
+            namespace: None,
+            name: "web_search".into(),
+        }),
+        true,
+    )
+    .unwrap();
     assert!(cloud.tools.is_empty() && cloud.allow_cloud_web_search);
     let required = ToolMapper::new(&tools, &ToolChoiceSpec::Required, false).unwrap();
     assert_eq!(required.tools_hash, auto.tools_hash);
     assert!(matches!(
-        ToolMapper::new(&tools, &ToolChoiceSpec::Named("unknown".into()), true),
+        ToolMapper::new(
+            &tools,
+            &ToolChoiceSpec::Named(ToolReference {
+                kind: ToolKind::Function,
+                namespace: None,
+                name: "unknown".into(),
+            }),
+            true,
+        ),
         Err(ToolMapError::UnknownTool),
     ));
 }

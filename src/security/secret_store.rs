@@ -17,7 +17,6 @@ use super::redact::redact_text;
 
 const LOCK_TIMEOUT: Duration = Duration::from_secs(10);
 const LOCK_RETRY_INTERVAL: Duration = Duration::from_millis(10);
-const STALE_LOCK_AGE: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum StorageMode {
@@ -53,13 +52,7 @@ pub struct FileFingerprint {
 }
 
 pub struct FileLockGuard {
-    lock_path: PathBuf,
-}
-
-impl Drop for FileLockGuard {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.lock_path);
-    }
+    _file: fs::File,
 }
 
 #[derive(Clone)]
@@ -81,6 +74,10 @@ impl SecretStore {
     }
 
     pub fn lock(&self) -> Result<FileLockGuard, SecretStoreError> {
+        self.lock_with_hook(|| {})
+    }
+
+    fn lock_with_hook(&self, mut on_wait: impl FnMut()) -> Result<FileLockGuard, SecretStoreError> {
         let parent = self
             .path
             .parent()
@@ -94,25 +91,19 @@ impl SecretStore {
             .unwrap_or("store");
         let lock_path = parent.join(format!("{file_name}.lock"));
         let deadline = std::time::Instant::now() + LOCK_TIMEOUT;
+        // Keep the lock file in place so all processes lock the same inode/file.
+        // The OS releases the lock when the owning handle closes, including on crash.
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock_path)?;
         loop {
-            match OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&lock_path)
-            {
-                Ok(mut file) => {
-                    let _ = writeln!(file, "{}", std::process::id());
-                    return Ok(FileLockGuard { lock_path });
-                }
-                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                    if let Ok(meta) = fs::metadata(&lock_path)
-                        && let Ok(modified) = meta.modified()
-                        && let Ok(age) = SystemTime::now().duration_since(modified)
-                        && age >= STALE_LOCK_AGE
-                    {
-                        let _ = fs::remove_file(&lock_path);
-                        continue;
-                    }
+            match file.try_lock() {
+                Ok(()) => return Ok(FileLockGuard { _file: file }),
+                Err(std::fs::TryLockError::WouldBlock) => {
+                    on_wait();
                     if std::time::Instant::now() >= deadline {
                         return Err(SecretStoreError::Io(format!(
                             "timed out waiting for lock {}",
@@ -121,7 +112,7 @@ impl SecretStore {
                     }
                     thread::sleep(LOCK_RETRY_INTERVAL);
                 }
-                Err(error) => return Err(error.into()),
+                Err(std::fs::TryLockError::Error(error)) => return Err(error.into()),
             }
         }
     }
@@ -331,6 +322,63 @@ mod tests {
                 0o600
             );
         }
+    }
+
+    #[test]
+    fn dropping_an_old_lock_guard_does_not_release_a_newer_holders_lock() {
+        use std::sync::mpsc;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("credentials.json");
+        let store = SecretStore::new(&path, StorageMode::Plain);
+        let first = store.lock().unwrap();
+
+        let (second_waiting_tx, second_waiting_rx) = mpsc::channel();
+        let (second_acquired_tx, second_acquired_rx) = mpsc::channel();
+        let (release_second_tx, release_second_rx) = mpsc::channel();
+        let second_store = store.clone();
+        let second = thread::spawn(move || {
+            let _guard = second_store
+                .lock_with_hook(|| second_waiting_tx.send(()).unwrap())
+                .unwrap();
+            second_acquired_tx.send(()).unwrap();
+            release_second_rx.recv().unwrap();
+        });
+
+        second_waiting_rx
+            .recv_timeout(Duration::from_secs(1))
+            .unwrap();
+        drop(first);
+        second_acquired_rx
+            .recv_timeout(Duration::from_secs(1))
+            .unwrap();
+
+        let (third_waiting_tx, third_waiting_rx) = mpsc::channel();
+        let (third_acquired_tx, third_acquired_rx) = mpsc::channel();
+        let third_store = store.clone();
+        let third = thread::spawn(move || {
+            let _guard = third_store
+                .lock_with_hook(|| third_waiting_tx.send(()).unwrap())
+                .unwrap();
+            third_acquired_tx.send(()).unwrap();
+        });
+        third_waiting_rx
+            .recv_timeout(Duration::from_secs(1))
+            .unwrap();
+        let third_acquired_while_second_holds = third_acquired_rx.try_recv().is_ok();
+
+        release_second_tx.send(()).unwrap();
+        second.join().unwrap();
+        let third_acquired_after_release = third_acquired_rx
+            .recv_timeout(Duration::from_secs(1))
+            .is_ok();
+        third.join().unwrap();
+
+        assert!(
+            !third_acquired_while_second_holds,
+            "dropping an old lock owner must not release a newer owner's lock"
+        );
+        assert!(third_acquired_after_release);
     }
 
     #[cfg(windows)]

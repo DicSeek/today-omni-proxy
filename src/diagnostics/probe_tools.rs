@@ -141,6 +141,7 @@ async fn probe(
     let mapper = ToolMapper::new(
         &[NormalizedTool {
             name: "probe_echo".into(), kind: ToolKind::Function,
+            namespace: None,
             description: "Echo the provided probe input.".into(),
             parameters: json!({"type": "object", "properties": {"input": {"type": "string"}}, "required": ["input"]}),
             format: None,

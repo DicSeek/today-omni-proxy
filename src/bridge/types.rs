@@ -12,6 +12,8 @@ pub struct NormalizedTurnRequest {
     pub tools: Vec<NormalizedTool>,
     pub tool_choice: ToolChoiceSpec,
     pub tool_outputs: Vec<ToolOutputItem>,
+    #[serde(default)]
+    pub has_compaction: bool,
     pub previous_response_id: Option<String>,
     pub session_key: Option<String>,
     pub preferred_account_id: Option<String>,
@@ -59,7 +61,7 @@ impl NormalizedMessage {
     }
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct MessageImage {
     /// Byte offset in the message text. Images without an offset follow the text.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -68,7 +70,7 @@ pub struct MessageImage {
     pub(crate) data: ImageData,
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub(crate) enum ImageData {
     Reference {
@@ -122,7 +124,7 @@ impl MessageImage {
         };
     }
 
-    fn fingerprint(&self) -> [u8; 32] {
+    pub(crate) fn fingerprint(&self) -> [u8; 32] {
         match &self.data {
             ImageData::Reference { fingerprint, .. }
             | ImageData::Omitted { fingerprint }
@@ -140,7 +142,7 @@ impl MessageImage {
     }
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct NormalizedImage {
     pub filename: String,
     pub mime_type: String,
@@ -242,6 +244,8 @@ mod tests {
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NormalizedTool {
     pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub namespace: Option<String>,
     pub kind: ToolKind,
     #[serde(default)]
     pub description: String,
@@ -251,7 +255,7 @@ pub struct NormalizedTool {
     pub format: Option<Value>,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ToolKind {
     Function,
@@ -267,13 +271,27 @@ pub enum ToolChoiceSpec {
     Auto,
     None,
     Required,
-    Named(String),
+    Named(ToolReference),
+    Allowed {
+        tools: Vec<ToolReference>,
+        required: bool,
+    },
+}
+
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+pub struct ToolReference {
+    pub kind: ToolKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub namespace: Option<String>,
+    pub name: String,
 }
 
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct ToolCallItem {
     pub call_id: String,
     pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub namespace: Option<String>,
     pub kind: ToolKind,
     /// Custom calls carry the exact input as a JSON string. Other calls carry an object.
     pub arguments: Value,
@@ -283,6 +301,8 @@ pub struct ToolCallItem {
 pub struct ToolOutputItem {
     pub call_id: String,
     pub output: Value,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<MessageImage>,
     #[serde(default)]
     pub is_error: bool,
 }
@@ -292,6 +312,7 @@ impl ToolOutputItem {
         Self {
             call_id: call_id.into(),
             output: output.into(),
+            images: Vec::new(),
             is_error: false,
         }
     }

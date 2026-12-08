@@ -47,6 +47,9 @@ pub enum Scenario {
     Pump,
     Required,
     Failed,
+    FailedAfterText,
+    NamespacedToolCall,
+    NamespacedSuspendedDisconnect,
 }
 
 #[derive(Clone, Default)]
@@ -57,6 +60,8 @@ pub struct Faults {
     pub tools_delay_ms: Option<u64>,
     pub late_tool_delay_ms: Option<u64>,
     pub live_resume_ticks: bool,
+    pub history_delay_ms: u64,
+    pub history_running_reads: usize,
     pub max_message_bytes: Option<usize>,
     pub rate_limited_account: Option<String>,
     pub rate_limited_message_account: Option<String>,
@@ -235,6 +240,10 @@ impl MockToday {
             upstream_jitter_ms: 0,
             ..GatewayConfig::default()
         }
+    }
+
+    pub fn address(&self) -> std::net::SocketAddr {
+        self.address
     }
 
     pub fn manager(&self, config: &GatewayConfig) -> SessionManager {
@@ -542,9 +551,23 @@ async fn history(
     State(state): State<MockState>,
     Query(query): Query<HashMap<String, String>>,
 ) -> Json<Value> {
-    let mut data = state.data.lock().unwrap();
-    data.audit.history_reads += 1;
-    Json(json!({"messages": query.get("conversationId").and_then(|id| data.histories.get(id))}))
+    state.data.lock().unwrap().audit.history_reads += 1;
+    if state.faults.history_delay_ms > 0 {
+        tokio::time::sleep(Duration::from_millis(state.faults.history_delay_ms)).await;
+    }
+    let data = state.data.lock().unwrap();
+    let mut messages = query
+        .get("conversationId")
+        .and_then(|id| data.histories.get(id))
+        .cloned();
+    if data.audit.history_reads <= state.faults.history_running_reads
+        && let Some(messages) = messages.as_mut()
+    {
+        for message in messages {
+            message["runStatus"] = json!("running");
+        }
+    }
+    Json(json!({"messages": messages}))
 }
 
 async fn message_v1(
@@ -640,7 +663,12 @@ async fn post_message(
     });
     let first = data.audit.requests.len() == 1;
     match state.faults.scenario {
-        Scenario::ToolLoop | Scenario::SuspendedDisconnect | Scenario::ChatToolLoop if first => {
+        Scenario::ToolLoop
+        | Scenario::SuspendedDisconnect
+        | Scenario::ChatToolLoop
+        | Scenario::NamespacedSuspendedDisconnect
+            if first =>
+        {
             data.event(
                 &device,
                 "chat.message_ready.v2",
@@ -657,10 +685,10 @@ async fn post_message(
                 "chat.message_updated.v2",
                 run.message("Starting. ", "Thinking through it."),
             );
-            let capabilities: &[&str] = if matches!(state.faults.scenario, Scenario::ChatToolLoop) {
-                &["codex__exec_command"]
-            } else {
-                &["codex__exec_command", "codex__apply_patch"]
+            let capabilities: &[&str] = match state.faults.scenario {
+                Scenario::ChatToolLoop => &["codex__exec_command"],
+                Scenario::NamespacedSuspendedDisconnect => &["codex__multi_agent_v1__close_agent"],
+                _ => &["codex__exec_command", "codex__apply_patch"],
             };
             send_group(
                 &data,
@@ -669,8 +697,10 @@ async fn post_message(
                 capabilities,
                 state.faults.late_tool_delay_ms,
             );
-            if matches!(state.faults.scenario, Scenario::SuspendedDisconnect)
-                && let Some(sender) = data.connected.get(&device).cloned()
+            if matches!(
+                state.faults.scenario,
+                Scenario::SuspendedDisconnect | Scenario::NamespacedSuspendedDisconnect
+            ) && let Some(sender) = data.connected.get(&device).cloned()
             {
                 tokio::spawn(async move {
                     tokio::time::sleep(Duration::from_millis(220)).await;
@@ -698,10 +728,21 @@ async fn post_message(
             data.send(&device, ServerFrame::Close);
         }
         Scenario::Probe => send_group(&data, &device, &mut run, &["codex__probe_echo"], None),
+        Scenario::NamespacedToolCall if first => {
+            send_group(
+                &data,
+                &device,
+                &mut run,
+                &["codex__multi_agent_v1__close_agent"],
+                None,
+            );
+        }
         Scenario::ResultRejected if first => {
             send_group(&data, &device, &mut run, &["codex__exec_command"], None);
         }
-        Scenario::SuspendedDisconnect | Scenario::ResultRejected => {
+        Scenario::SuspendedDisconnect
+        | Scenario::ResultRejected
+        | Scenario::NamespacedSuspendedDisconnect => {
             data.audit.uploaded_before_rebuilt = !data.audit.uploads.is_empty();
             finish(&data, &device, &run, "Rebuilt answer.");
         }
@@ -716,6 +757,16 @@ async fn post_message(
             send_group(&data, &device, &mut run, &["codex__exec_command"], None)
         }
         Scenario::Failed => {
+            let mut scope = run.scope();
+            scope["error"] = json!({"message": "raw-private-error-fixture"});
+            data.event(&device, "chat.run_failed.v2", scope);
+        }
+        Scenario::FailedAfterText => {
+            data.event(
+                &device,
+                "chat.message_ready.v2",
+                run.message("Partial answer before failure.", "Thinking"),
+            );
             let mut scope = run.scope();
             scope["error"] = json!({"message": "raw-private-error-fixture"});
             data.event(&device, "chat.run_failed.v2", scope);
@@ -774,6 +825,7 @@ fn send_group(
         let args = match *capability {
             "codex__apply_patch" => json!({"input": PATCH}),
             "codex__probe_echo" => json!({"input": "today-probe-ok"}),
+            "codex__multi_agent_v1__close_agent" => json!({"agent_id": "agent-1"}),
             _ => json!({"command": ["echo", "test"]}),
         };
         run.pending.insert(id.clone());
@@ -925,6 +977,9 @@ fn handle_client_frame(state: &MockState, device: &str, frame: Value) {
                         }
                         Scenario::ChatToolLoop => finish(&data, device, &run, "Starting. Done."),
                         Scenario::Probe => finish(&data, device, &run, "today-probe-ok"),
+                        Scenario::NamespacedToolCall => {
+                            finish(&data, device, &run, "Namespace result accepted.")
+                        }
                         Scenario::ResultRejected => {
                             let mut rejected = run.scope();
                             rejected["error"] = json!({"message": "invocation result rejected"});

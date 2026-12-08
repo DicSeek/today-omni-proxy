@@ -72,6 +72,7 @@ pub(super) async fn handle(
                         items.push(InputItem::Call(ToolCallItem {
                             call_id: field(call, "id")?.into(),
                             name: field(function, "name")?.into(),
+                            namespace: call["namespace"].as_str().map(str::to_owned),
                             kind: ToolKind::Function,
                             arguments,
                         }));
@@ -81,6 +82,7 @@ pub(super) async fn handle(
             "tool" => items.push(InputItem::Output(ToolOutputItem {
                 call_id: field(message, "tool_call_id")?.into(),
                 output: message_content(role, &message["content"])?.text.into(),
+                images: Vec::new(),
                 is_error: message["is_error"].as_bool().unwrap_or_default(),
             })),
             _ => return Err(ApiError::invalid("Unsupported Chat message role")),
@@ -201,10 +203,14 @@ pub(super) async fn handle(
 }
 
 fn function_call(call: &ToolCallItem) -> Value {
-    json!({
+    let mut value = json!({
         "id": call.call_id, "type": "function",
         "function": {"name": call.name, "arguments": tool_arguments(call)}
-    })
+    });
+    if let Some(namespace) = &call.namespace {
+        value["namespace"] = json!(namespace);
+    }
+    value
 }
 
 struct Projection {

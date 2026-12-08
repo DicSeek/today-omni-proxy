@@ -24,7 +24,7 @@ use super::{
     protocol::{
         ApiError, InputItem, MessageContent, UNSUPPORTED_CONTENT, dispatch, field,
         history_arguments, message_content, message_parts, normalize_tools, session_key, sse,
-        tool_choice, with_recovery,
+        tool_choice, tool_output_content, with_recovery,
     },
 };
 
@@ -51,8 +51,11 @@ pub(super) async fn handle(
     let tools = normalize_tools(body.tools.as_deref().unwrap_or(&[]), false)?;
     let tool_choice_specified = !body.tool_choice.is_null();
     let tool_choice = tool_choice(&body.tool_choice, &tools, false)?;
-    let items = input_items(&body.input)?;
-    if items.is_empty() && body.previous_response_id.is_none() {
+    let ParsedInput {
+        items,
+        has_compaction,
+    } = input_items(&body.input)?;
+    if items.is_empty() && body.previous_response_id.is_none() && !has_compaction {
         return Err(ApiError::invalid("Responses input is required"));
     }
     let instructions_specified = body.instructions.is_some();
@@ -66,6 +69,7 @@ pub(super) async fn handle(
         tools_specified,
         tool_choice_specified,
         instructions_specified,
+        has_compaction,
         ..Default::default()
     };
     let mut turn = dispatch(
@@ -107,15 +111,27 @@ pub(super) async fn handle(
     }
 }
 
-fn input_items(input: &Value) -> Result<Vec<InputItem<MessageContent<'_>>>, ApiError> {
+struct ParsedInput<'a> {
+    items: Vec<InputItem<MessageContent<'a>>>,
+    has_compaction: bool,
+}
+
+fn input_items(input: &Value) -> Result<ParsedInput<'_>, ApiError> {
     match input {
-        Value::String(text) => Ok(vec![InputItem::Message(MessageContent::new(
-            "user",
-            text.clone(),
-        ))]),
-        Value::Null => Ok(Vec::new()),
+        Value::String(text) => Ok(ParsedInput {
+            items: vec![InputItem::Message(MessageContent::new(
+                "user",
+                text.clone(),
+            ))],
+            has_compaction: false,
+        }),
+        Value::Null => Ok(ParsedInput {
+            items: Vec::new(),
+            has_compaction: false,
+        }),
         Value::Array(items) => {
             let mut parsed = Vec::new();
+            let mut has_compaction = false;
             for item in items {
                 let kind = item["type"].as_str().unwrap_or("message");
                 match kind {
@@ -143,6 +159,7 @@ fn input_items(input: &Value) -> Result<Vec<InputItem<MessageContent<'_>>>, ApiE
                         parsed.push(InputItem::Call(ToolCallItem {
                             call_id: field(item, "call_id")?.into(),
                             name: field(item, "name")?.into(),
+                            namespace: item["namespace"].as_str().map(str::to_owned),
                             kind: if custom {
                                 ToolKind::Custom
                             } else {
@@ -155,17 +172,23 @@ fn input_items(input: &Value) -> Result<Vec<InputItem<MessageContent<'_>>>, ApiE
                         let output = item
                             .get("output")
                             .ok_or_else(|| ApiError::invalid("Tool output is required"))?;
+                        let (output, images) = tool_output_content(output)?;
                         parsed.push(InputItem::Output(ToolOutputItem {
                             call_id: field(item, "call_id")?.into(),
-                            output: output.clone(),
+                            output,
+                            images,
                             is_error: item["is_error"].as_bool().unwrap_or_default(),
                         }));
                     }
                     "reasoning" => {}
+                    "compaction" => has_compaction = true,
                     _ => return Err(ApiError::invalid(UNSUPPORTED_CONTENT)),
                 }
             }
-            Ok(parsed)
+            Ok(ParsedInput {
+                items: parsed,
+                has_compaction,
+            })
         }
         _ => Err(ApiError::invalid(
             "Responses input must be text or an array",
@@ -289,11 +312,9 @@ impl Projection {
     }
 
     fn response(&self, status: &str, usage: Value, error: Value) -> Value {
-        let failed = status == "failed";
         json!({
             "id": self.id, "object": "response", "created_at": self.created, "status": status,
-            "model": if failed { "" } else { &self.model },
-            "output": if failed { &[][..] } else { &self.output },
+            "model": &self.model, "output": &self.output,
             "parallel_tool_calls": true, "usage": usage, "error": error, "incomplete_details": null
         })
     }
@@ -393,6 +414,9 @@ impl Projection {
         let index = self.output.len();
         let id = deterministic_item_id(prefix, &self.id, index, &call.call_id);
         let mut item = json!({"id": id, "type": kind, "name": call.name, "call_id": call.call_id, "status": "in_progress", (field): ""});
+        if let Some(namespace) = &call.namespace {
+            item["namespace"] = json!(namespace);
+        }
         self.emit(
             "response.output_item.added",
             json!({"output_index": index, "item": item}),
@@ -404,6 +428,9 @@ impl Projection {
         let mut done = json!({"item_id": id, "output_index": index, (field): input});
         if !custom {
             done["name"] = json!(call.name);
+        }
+        if let Some(namespace) = &call.namespace {
+            done["namespace"] = json!(namespace);
         }
         self.emit(done_name, done);
         item[field] = json!(input);

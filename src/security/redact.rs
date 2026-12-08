@@ -51,13 +51,35 @@ pub(crate) fn redact_status_text<'a>(
     text: &str,
     secrets: impl IntoIterator<Item = &'a str>,
 ) -> String {
-    if secrets
-        .into_iter()
-        .any(|secret| !secret.is_empty() && text.contains(secret))
-    {
-        return MASK.into();
+    for secret in secrets.into_iter().filter(|secret| !secret.is_empty()) {
+        if text.contains(secret) {
+            return MASK.into();
+        }
+        let encoded = percent_encode(secret);
+        if !encoded.is_empty() {
+            let lower_text = text.to_ascii_lowercase();
+            let lower_encoded = encoded.to_ascii_lowercase();
+            if lower_text.contains(&lower_encoded)
+                || lower_text.contains(&lower_encoded.replace("%20", "+"))
+            {
+                return MASK.into();
+            }
+        }
     }
     PHONE.replace_all(&redact_text(text), MASK).into_owned()
+}
+
+fn percent_encode(value: &str) -> String {
+    let mut encoded = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+            encoded.push(byte as char);
+        } else {
+            encoded.push('%');
+            encoded.push_str(&format!("{byte:02X}"));
+        }
+    }
+    encoded
 }
 
 fn redact_fragment(text: &str) -> String {
@@ -187,6 +209,23 @@ mod tests {
         assert_eq!(
             serde_json::from_str::<Value>(&text).unwrap(),
             json!({"ticket": MASK, "safe": true})
+        );
+    }
+
+    #[test]
+    fn redacts_unlabeled_and_percent_encoded_known_credentials() {
+        let secret = "short%cookie";
+        assert_eq!(
+            redact_status_text("credential rejected: short%cookie", [secret]),
+            MASK
+        );
+        assert_eq!(
+            redact_status_text("credential rejected: short%25cookie", [secret]),
+            MASK
+        );
+        assert_eq!(
+            redact_status_text("credential rejected: short%2fcookie", ["short/cookie"]),
+            MASK
         );
     }
 }

@@ -81,7 +81,11 @@ impl TodayHttpError {
         error
     }
 
-    pub(crate) async fn from_response_with_detail(operation: &str, response: Response) -> Self {
+    pub(crate) async fn from_response_with_detail_and_secrets(
+        operation: &str,
+        response: Response,
+        secrets: &[&str],
+    ) -> Self {
         let mut error = Self::from_response(operation, &response);
         let Ok(body) = limited_body(response)
             .await
@@ -91,11 +95,15 @@ impl TodayHttpError {
         };
         error.enforcement = enforcement_signal(&body);
         if let Some(detail) = extract_error_detail(&body) {
-            let safe = redact_status_text(&detail, std::iter::empty());
-            let collapsed = collapse_whitespace(&safe);
-            let clipped: String = collapsed.chars().take(240).collect();
-            if !clipped.is_empty() {
-                error.message = format!("{} ({clipped})", error.message);
+            let safe = redact_status_text(&detail, secrets.iter().copied());
+            if safe == "[REDACTED]" {
+                error.message = safe;
+            } else {
+                let collapsed = collapse_whitespace(&safe);
+                let clipped: String = collapsed.chars().take(240).collect();
+                if !clipped.is_empty() {
+                    error.message = format!("{} ({clipped})", error.message);
+                }
             }
         }
         error
@@ -190,10 +198,11 @@ pub(crate) fn build_client_with_jar(
     })
 }
 
-pub(crate) async fn send(
+pub(crate) async fn send_with_secrets(
     request: RequestBuilder,
     operation: &str,
     control: &Arc<RequestControl>,
+    secrets: &[&str],
 ) -> Result<Response, TodayHttpError> {
     let permit = control.acquire().await?;
     let result = request.send().await;
@@ -216,7 +225,9 @@ pub(crate) async fn send(
         TodayHttpError::new(HttpErrorKind::Transport, &format!("{operation} {detail}"))
     })?;
     if response.status().is_client_error() || response.status().is_server_error() {
-        let error = TodayHttpError::from_response_with_detail(operation, response).await;
+        let error =
+            TodayHttpError::from_response_with_detail_and_secrets(operation, response, secrets)
+                .await;
         if error.enforcement {
             control
                 .observe(Ok(StatusCode::FORBIDDEN), error.retry_after)
@@ -280,12 +291,16 @@ async fn limited_body(mut response: Response) -> Result<Vec<u8>, TodayHttpError>
     Ok(bytes)
 }
 
-pub(crate) async fn response_json(
+pub(crate) async fn response_json_with_secrets(
     response: Response,
     operation: &str,
+    secrets: &[&str],
 ) -> Result<Value, TodayHttpError> {
     if !response.status().is_success() {
-        return Err(TodayHttpError::from_response_with_detail(operation, response).await);
+        return Err(TodayHttpError::from_response_with_detail_and_secrets(
+            operation, response, secrets,
+        )
+        .await);
     }
     if response.status() == StatusCode::NO_CONTENT {
         return Ok(Value::Null);
@@ -452,11 +467,12 @@ impl TodayHttpClient {
         device_id: &str,
     ) -> Result<WsTicket, TodayHttpError> {
         let operation = "create WebSocket ticket";
-        let response = send(
+        let response = send_with_secrets(
             self.request(Method::POST, constants::WS_TICKET, jwt, Some(device_id))?
                 .json(&json!({"deviceId": device_id})),
             operation,
             &self.control,
+            &[jwt],
         )
         .await?;
         let header_url = response
@@ -464,7 +480,7 @@ impl TodayHttpClient {
             .get("x-websocket-url")
             .and_then(|value| value.to_str().ok())
             .map(str::to_owned);
-        let value = response_json(response, operation).await?;
+        let value = response_json_with_secrets(response, operation, &[jwt]).await?;
         let data = value.get("data").unwrap_or(&value);
         let ticket = string_from(data, &["ticket", "wsTicket"])
             .filter(|ticket| !ticket.is_empty())
@@ -484,14 +500,15 @@ impl TodayHttpClient {
         let mut registration =
             serde_json::to_value(registration).map_err(|_| TodayHttpError::invalid(operation))?;
         registration["version"] = json!(self.app_version);
-        let response = send(
+        let response = send_with_secrets(
             self.request(Method::POST, constants::DEVICES, jwt, None)?
                 .json(&registration),
             operation,
             &self.control,
+            &[jwt],
         )
         .await?;
-        let value = response_json(response, operation).await?;
+        let value = response_json_with_secrets(response, operation, &[jwt]).await?;
         let data = value.get("data").unwrap_or(&value);
         string_from(data.get("device").unwrap_or(data), &["id", "deviceId"])
             .filter(|id| !id.is_empty())
@@ -515,16 +532,17 @@ impl TodayHttpClient {
             .map_err(|_| {
                 TodayHttpError::new(HttpErrorKind::Configuration, "invalid connector headers")
             })?;
-        let response = send(
+        let response = send_with_secrets(
             self.client_for_jwt(jwt)?
                 .put(url)
                 .headers(headers)
                 .json(catalog),
             operation,
             &self.control,
+            &[jwt],
         )
         .await?;
-        success(response, operation).await
+        success_with_secrets(response, operation, &[jwt]).await
     }
 
     pub async fn send_message(
@@ -610,15 +628,21 @@ impl TodayHttpClient {
         });
         self.control
             .reserve_tokens(input_estimate.saturating_add(self.output_token_reserve))?;
-        let response = send(
+        let response = send_with_secrets(
             self.request(Method::POST, path, jwt, Some(device_id))?
                 .json(&payload),
             operation,
             &self.control,
+            &[jwt],
         )
         .await?;
         if !response.status().is_success() {
-            return Err(TodayHttpError::from_response_with_detail(operation, response).await);
+            return Err(TodayHttpError::from_response_with_detail_and_secrets(
+                operation,
+                response,
+                &[jwt],
+            )
+            .await);
         }
         let bytes = response
             .bytes()
@@ -662,7 +686,7 @@ impl TodayHttpClient {
             .file_name(file.filename.clone())
             .mime_str(&file.mime_type)
             .map_err(|_| TodayHttpError::invalid(operation))?;
-        let response = send(
+        let response = send_with_secrets(
             self.request(Method::POST, constants::FILES, jwt, Some(device_id))?
                 .multipart(
                     multipart::Form::new()
@@ -672,9 +696,10 @@ impl TodayHttpClient {
                 ),
             operation,
             &self.control,
+            &[jwt],
         )
         .await?;
-        let value = response_json(response, operation).await?;
+        let value = response_json_with_secrets(response, operation, &[jwt]).await?;
         uploaded_file(&value)
             .cloned()
             .ok_or_else(|| TodayHttpError::invalid(operation))
@@ -687,7 +712,7 @@ impl TodayHttpClient {
         conversation_id: &str,
     ) -> Result<Vec<Value>, TodayHttpError> {
         let operation = "list conversation messages";
-        let response = send(
+        let response = send_with_secrets(
             self.request(
                 Method::GET,
                 constants::CONVERSATION_MESSAGES,
@@ -697,9 +722,10 @@ impl TodayHttpClient {
             .query(&[("conversationId", conversation_id)]),
             operation,
             &self.control,
+            &[jwt],
         )
         .await?;
-        let value = response_json(response, operation).await?;
+        let value = response_json_with_secrets(response, operation, &[jwt]).await?;
         let data = value.get("data").unwrap_or(&value);
         data.as_array()
             .or_else(|| data["messages"].as_array())
@@ -714,14 +740,15 @@ impl TodayHttpClient {
         model_id: &str,
     ) -> Result<(), TodayHttpError> {
         let operation = "switch model option";
-        let response = send(
+        let response = send_with_secrets(
             self.request(Method::PUT, constants::MODEL_OPTION, jwt, None)?
                 .json(&json!({"optionId": model_id})),
             operation,
             &self.control,
+            &[jwt],
         )
         .await?;
-        success(response, operation).await
+        success_with_secrets(response, operation, &[jwt]).await
     }
 
     pub async fn get_pricing_status(&self, jwt: &str) -> Result<PricingStatus, TodayHttpError> {
@@ -735,21 +762,29 @@ impl TodayHttpClient {
 
     async fn get_pricing(&self, jwt: &str, path: &str) -> Result<Value, TodayHttpError> {
         let operation = "get pricing information";
-        let response = send(
+        let response = send_with_secrets(
             self.request(Method::GET, path, jwt, None)?,
             operation,
             &self.control,
+            &[jwt],
         )
         .await?;
-        response_json(response, operation).await
+        response_json_with_secrets(response, operation, &[jwt]).await
     }
 }
 
-async fn success(response: Response, operation: &str) -> Result<(), TodayHttpError> {
+async fn success_with_secrets(
+    response: Response,
+    operation: &str,
+    secrets: &[&str],
+) -> Result<(), TodayHttpError> {
     if response.status().is_success() {
         Ok(())
     } else {
-        Err(TodayHttpError::from_response_with_detail(operation, response).await)
+        Err(
+            TodayHttpError::from_response_with_detail_and_secrets(operation, response, secrets)
+                .await,
+        )
     }
 }
 
@@ -966,6 +1001,14 @@ mod tests {
     use super::*;
 
     async fn send_with_mock_error(status: StatusCode, body: &'static str) -> TodayHttpError {
+        send_with_mock_error_and_jwt(status, body.to_owned(), "jwt-test").await
+    }
+
+    async fn send_with_mock_error_and_jwt(
+        status: StatusCode,
+        body: String,
+        jwt: &str,
+    ) -> TodayHttpError {
         let app = Router::new().route(
             constants::MESSAGES_V1,
             post(move || async move { (status, body) }),
@@ -985,7 +1028,7 @@ mod tests {
         let client = TodayHttpClient::new(&config).unwrap();
         let err = client
             .send_message(
-                "jwt-test",
+                jwt,
                 "dev-test",
                 &SendMessage {
                     client_message_id: "msg-1".into(),
@@ -1056,6 +1099,15 @@ mod tests {
         assert!(!rendered.contains("secret-tok-val"));
         assert!(!rendered.contains("eyJhbGciOiJIUzI1NiJ9"));
         assert!(!rendered.contains("13800138000"));
+    }
+
+    #[tokio::test]
+    async fn send_message_error_redacts_unlabeled_short_credential_echo() {
+        let jwt = "short%cookie".to_owned();
+        let body = format!(r#"{{"error":{{"message":"credential rejected: {jwt}"}}}}"#);
+        let err = send_with_mock_error_and_jwt(StatusCode::UNAUTHORIZED, body, &jwt).await;
+        assert!(!err.to_string().contains(&jwt));
+        assert!(err.to_string().contains("[REDACTED]"));
     }
 
     #[tokio::test]

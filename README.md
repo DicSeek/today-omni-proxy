@@ -12,7 +12,7 @@
 
 ## 编译与发布
 
-安装支持 Rust Edition 2024 的 Rust 工具链，在工程目录运行：
+安装 Rust 1.89 或更高版本的 Rust 工具链，在工程目录运行：
 
 ```powershell
 cargo build --release
@@ -72,7 +72,11 @@ today-gw serve --host 127.0.0.1 --port 8787 --data-dir '<数据目录>'
 
 | 能力 / 字段 | 支持状态 | 说明与边界 |
 | :--- | :--- | :--- |
-| `POST /v1/responses`（流式 SSE / 非流式） | 已支持 | 完整序列号状态机、`reasoning` 摘要、原生多轮工具循环、并行工具合批、`custom`（`apply_patch`）、断线重建 |
+| `POST /v1/responses`（流式 SSE / 非流式） | 已支持 | 连续 `sequence_number`、`reasoning` 摘要、多轮与并行工具调用、`custom`（`apply_patch`）、断线重建；支持 `function_call_output` 文本与图片内容块 |
+| `tool_choice`（含 `allowed_tools`） | 已支持 | `auto` / `none` / `required` / 指定工具 / `allowed_tools` 按工具类型、命名空间和名称筛选；Codex `namespace` 容器会展开并保留在工具调用项中 |
+| MCP 工具 | 不支持 | 请求包含 `type: "mcp"` 时在上游执行前返回 HTTP 400；Today 网关没有 MCP 客户端执行器 |
+| Responses 历史 `reasoning` / `refusal` / `compaction` 项 | 部分支持 | assistant `refusal` 文本保留在历史中；`reasoning` 项忽略；`compaction` 仅在仍连接且未重建的 Today 会话中接受，冷启动或会话重建后返回 HTTP 400 并要求发送普通完整历史 |
+| `store` / `reasoning.effort` / `reasoning.summary` / `text.format` / `truncation` / `include` / `service_tier` | 接收但不映射 | Today 上游没有对应控制项；推理内容与格式由 Today 返回 |
 | `POST /v1/chat/completions`（流式 / 非流式） | 已支持 | 归一化到同一 `TodaySessionActor` 引擎，支持工具调用与 `reasoning_content` |
 | `GET /v1/models` | 已支持 | 汇总内置别名与账号池已探测模型 |
 | `GET /health` / `/health/live` / `/health/ready` | 已支持 | `/health/live` 恒返回 200；`/health/ready` 仅在存在 Active 账号且有可用/可抢占槽位时返回 200（否则 503） |

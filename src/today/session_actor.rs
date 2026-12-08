@@ -25,7 +25,7 @@ use crate::{
         media::{IMAGES_REQUIRE_V1, ImageError, images_to_skip, load_image, prepare_images},
         prompt_builder::{
             AttachmentPayload, PromptPayload, build_followup_prompt, build_prompt,
-            truncate_tool_result,
+            truncate_tool_result, truncate_tool_result_with_offsets,
         },
         tool_mapper::ToolMapper,
     },
@@ -45,6 +45,7 @@ use super::{
 const MAX_BACKFILL_RECONNECTS: u8 = 3;
 const BACKFILL_DELAYS_MS: [u64; 5] = [500, 1_000, 2_000, 4_000, 8_000];
 const HISTORY_BYTES: usize = 512 * 1024;
+const HISTORY_FINGERPRINT_WINDOW: usize = 8_192;
 const REBUILD_INSTRUCTION_BYTES: usize = 128 * 1024;
 const IDEMPOTENCY_CACHE_CAPACITY: usize = 256;
 const KNOWN_RESPONSES_CAPACITY: usize = 1024;
@@ -92,6 +93,7 @@ enum Command {
 pub(crate) enum TurnDispatchError {
     Today(TodayHttpError),
     InvalidImage(ImageError),
+    CompactionContextUnavailable,
 }
 
 impl From<TodayHttpError> for TurnDispatchError {
@@ -183,7 +185,15 @@ impl ToolIdempotencyKey {
             .into_iter()
             .map(|output| {
                 let encoded = serde_json::to_vec(&output.output).unwrap_or_default();
-                let digest: [u8; 32] = Sha256::digest(&encoded).into();
+                let mut hasher = Sha256::new();
+                hasher.update((encoded.len() as u64).to_le_bytes());
+                hasher.update(encoded);
+                hasher.update((output.images.len() as u64).to_le_bytes());
+                for image in &output.images {
+                    hasher.update(image.fingerprint());
+                    hasher.update(image.text_offset.unwrap_or(usize::MAX).to_le_bytes());
+                }
+                let digest: [u8; 32] = hasher.finalize().into();
                 (output.call_id.clone(), digest, output.is_error)
             })
             .collect();
@@ -354,6 +364,14 @@ impl SessionManager {
                 TurnDispatchError::InvalidImage(error) => {
                     let mut error =
                         TodayHttpError::new(HttpErrorKind::Configuration, error.message());
+                    error.status = Some(StatusCode::BAD_REQUEST);
+                    error
+                }
+                TurnDispatchError::CompactionContextUnavailable => {
+                    let mut error = TodayHttpError::new(
+                        HttpErrorKind::Configuration,
+                        "Compaction context is unavailable; resend the ordinary full conversation history",
+                    );
                     error.status = Some(StatusCode::BAD_REQUEST);
                     error
                 }
@@ -530,7 +548,11 @@ pub struct TodaySessionActor {
     tool_choice: ToolChoiceSpec,
     instructions: String,
     history: Vec<NormalizedMessage>,
-    history_fingerprints: Vec<[u8; 32]>,
+    // Keep a bounded suffix for shortened transcript overlap; the rolling
+    // digest and count cover full transcripts after older messages are evicted.
+    history_fingerprints: VecDeque<[u8; 32]>,
+    history_fingerprint_count: usize,
+    history_fingerprint_digest: [u8; 32],
     batch_history: Vec<NormalizedMessage>,
     conversation_id: Option<String>,
     cursor: RunCursor,
@@ -566,7 +588,9 @@ impl TodaySessionActor {
             tool_choice: ToolChoiceSpec::Auto,
             instructions: String::new(),
             history: Vec::new(),
-            history_fingerprints: Vec::new(),
+            history_fingerprints: VecDeque::new(),
+            history_fingerprint_count: 0,
+            history_fingerprint_digest: [0; 32],
             batch_history: Vec::new(),
             conversation_id: None,
             cursor: RunCursor::default(),
@@ -621,7 +645,17 @@ impl TodaySessionActor {
                 _ = wait_for(self.coalesce_deadline) => self.emit_batch().await,
                 _ = wait_for(self.progress_deadline) => self.progress().await,
                 _ = wait_for(self.backfill_deadline) => {
-                    if let Err(error) = self.poll_backfill().await { self.fail(&error.to_string()); }
+                    if let Some(consumer) = self.turn.as_ref().map(|turn| turn.events.clone()) {
+                        tokio::select! {
+                            biased;
+                            _ = consumer.closed() => self.abort_disconnected_consumer().await,
+                            result = self.poll_backfill() => {
+                                if let Err(error) = result { self.fail(&error.to_string()); }
+                            }
+                        }
+                    } else if let Err(error) = self.poll_backfill().await {
+                        self.fail(&error.to_string());
+                    }
                 }
                 command = commands.recv() => {
                     let Some(command) = command else { break };
@@ -629,8 +663,21 @@ impl TodaySessionActor {
                 }
                 event = next_ws(&mut self.ws) => {
                     let action = async {
-                        if let Some(event) = event { self.handle_ws(event).await }
-                        else { self.disconnected().await; Ok(()) }
+                        if let Some(event) = event {
+                            self.handle_ws(event).await
+                        } else if let Some(consumer) = self.turn.as_ref().map(|turn| turn.events.clone()) {
+                            tokio::select! {
+                                biased;
+                                _ = consumer.closed() => {
+                                    self.abort_disconnected_consumer().await;
+                                    Ok(())
+                                }
+                                _ = self.disconnected() => Ok(()),
+                            }
+                        } else {
+                            self.disconnected().await;
+                            Ok(())
+                        }
                     };
                     let result = if let Some(deadline) = turn_deadline {
                         tokio::time::timeout_at(deadline, action).await
@@ -681,6 +728,17 @@ impl TodaySessionActor {
         mut reply: oneshot::Sender<Result<TurnSubscription, TurnDispatchError>>,
     ) {
         if reply.is_closed() {
+            return;
+        }
+        if request.has_compaction && !self.can_continue_compaction_request(&request) {
+            let _ = reply.send(Err(TurnDispatchError::CompactionContextUnavailable));
+            if self.state == ActorState::Idle
+                && self.conversation_id.is_none()
+                && self.binding.is_none()
+            {
+                self.state = ActorState::Failed;
+                self.remove_all_routes();
+            }
             return;
         }
         let allowed = if request.tool_outputs.is_empty() {
@@ -834,6 +892,33 @@ impl TodaySessionActor {
         }
     }
 
+    fn can_continue_compaction_request(&self, request: &NormalizedTurnRequest) -> bool {
+        if self.state != ActorState::CompletedIdle
+            || self.conversation_id.is_none()
+            || self.evicted
+            || self.ws.as_ref().is_none_or(TodayWsClient::is_closed)
+            || request.messages.is_empty()
+            || !request.tool_outputs.is_empty()
+            || request
+                .messages
+                .iter()
+                .any(|message| !message.images.is_empty())
+        {
+            return false;
+        }
+        let model_unchanged = request.model.trim().is_empty()
+            || self.accounts.resolve_model_id(&request.model) == self.model;
+        let instructions_unchanged = !(request.instructions_specified
+            || !request.instructions.is_empty())
+            || request.instructions == self.instructions;
+        let tools_unchanged =
+            !(request.tools_specified || !request.tools.is_empty()) || request.tools == self.tools;
+        let choice_unchanged = !(request.tool_choice_specified
+            || request.tool_choice != ToolChoiceSpec::Auto)
+            || request.tool_choice == self.tool_choice;
+        model_unchanged && instructions_unchanged && tools_unchanged && choice_unchanged
+    }
+
     fn validate_outputs(&self, outputs: &[ToolOutputItem]) -> Result<(), TodayHttpError> {
         if outputs.is_empty() {
             return Ok(());
@@ -882,7 +967,24 @@ impl TodaySessionActor {
         } else {
             0
         };
+        let output_image_start = request.messages.len();
+        let output_count = request.tool_outputs.len();
+        for output in &mut request.tool_outputs {
+            request.messages.push(NormalizedMessage {
+                role: "tool result".into(),
+                content: output.output.as_str().unwrap_or_default().to_owned(),
+                images: std::mem::take(&mut output.images),
+            });
+        }
         prepare_images(&mut request.messages, turn_start, load_image).await?;
+        let output_messages = request.messages.split_off(output_image_start);
+        for (output, message) in request
+            .tool_outputs
+            .iter_mut()
+            .zip(output_messages.into_iter().take(output_count))
+        {
+            output.images = message.images;
+        }
         request
             .messages
             .retain(|message| !message.is_empty_assistant());
@@ -955,6 +1057,11 @@ impl TodaySessionActor {
         let mut native = !policy_changed
             && self.state == ActorState::SuspendedWaitingTools
             && self.ws.as_ref().is_some_and(|ws| !ws.is_closed())
+            && request.messages.is_empty()
+            && request
+                .tool_outputs
+                .iter()
+                .all(|output| output.images.is_empty())
             && self
                 .awaiting_calls
                 .iter()
@@ -983,7 +1090,16 @@ impl TodaySessionActor {
                 .as_str()
                 .map(str::to_owned)
                 .unwrap_or_else(|| output.output.to_string());
-            let shortened = truncate_tool_result(&text, self.config.tool_result_max_bytes);
+            let image_offsets: Vec<_> = output
+                .images
+                .iter()
+                .map(|image| image.text_offset.unwrap_or(text.len()).min(text.len()))
+                .collect();
+            let (shortened, mut image_offsets) = truncate_tool_result_with_offsets(
+                &text,
+                self.config.tool_result_max_bytes,
+                &image_offsets,
+            );
             let label = if output.is_error {
                 "tool error"
             } else {
@@ -994,10 +1110,22 @@ impl TodaySessionActor {
             } else {
                 shortened.clone()
             };
-            tool_history.push(NormalizedMessage::new(
-                label,
-                format!("{} ({}):\n{context}", call.call.name, call.call.call_id),
-            ));
+            if output.is_error && context != shortened {
+                // Redaction may change byte lengths. Keep the images, but move
+                // their anchors to the safe end of the redacted text.
+                image_offsets.fill(context.len());
+            }
+            let prefix = format!(
+                "{} ({}):\n",
+                qualified_tool_name(call.call.namespace.as_deref(), &call.call.name),
+                call.call.call_id
+            );
+            let mut result = NormalizedMessage::new(label, format!("{prefix}{context}"));
+            result.images = output.images;
+            for (image, offset) in result.images.iter_mut().zip(image_offsets) {
+                image.text_offset = Some(prefix.len() + offset);
+            }
+            tool_history.push(result);
             if let Some(ws) = ws {
                 let id = call.upstream_id.as_deref().expect("native invocation ID");
                 let outcome = if output.is_error {
@@ -1683,7 +1811,11 @@ impl TodaySessionActor {
                     );
                     NormalizedMessage::new(
                         "assistant tool call",
-                        format!("{} ({}):\n{arguments}", call.name, call.call_id),
+                        format!(
+                            "{} ({}):\n{arguments}",
+                            qualified_tool_name(call.namespace.as_deref(), &call.name),
+                            call.call_id
+                        ),
                     )
                 })
                 .collect();
@@ -2039,7 +2171,9 @@ impl TodaySessionActor {
         }
         let required = matches!(
             self.tool_choice,
-            ToolChoiceSpec::Required | ToolChoiceSpec::Named(_)
+            ToolChoiceSpec::Required
+                | ToolChoiceSpec::Named(_)
+                | ToolChoiceSpec::Allowed { required: true, .. }
         ) && !mapper.tools.is_empty()
             && self.seen_invocations.is_empty()
             && !self.resumed_native;
@@ -2205,6 +2339,10 @@ impl TodaySessionActor {
     }
 
     fn drop_replayed_messages(&self, messages: &mut Vec<NormalizedMessage>) {
+        if let Some(overlap) = self.full_transcript_overlap(messages) {
+            messages.drain(..overlap);
+            return;
+        }
         let mut past = self.history_fingerprints.iter();
         // A client can replay a shortened transcript that omits earlier replies.
         let overlap = messages
@@ -2223,7 +2361,14 @@ impl TodaySessionActor {
     fn extend_history(&mut self, messages: Vec<NormalizedMessage>) {
         for mut message in messages {
             // Keep the original signature after dropping replay text or images.
-            self.history_fingerprints.push(message.fingerprint());
+            let fingerprint = message.fingerprint();
+            self.history_fingerprint_digest =
+                extend_fingerprint_digest(self.history_fingerprint_digest, fingerprint);
+            self.history_fingerprint_count = self.history_fingerprint_count.saturating_add(1);
+            if self.history_fingerprints.len() == HISTORY_FINGERPRINT_WINDOW {
+                self.history_fingerprints.pop_front();
+            }
+            self.history_fingerprints.push_back(fingerprint);
             if message.content.len() > HISTORY_BYTES / 2 {
                 message.content = truncate_tool_result(&message.content, HISTORY_BYTES / 2);
                 for image in &mut message.images {
@@ -2302,6 +2447,20 @@ impl TodaySessionActor {
             }
         }
     }
+
+    fn full_transcript_overlap(&self, messages: &[NormalizedMessage]) -> Option<usize> {
+        let count = self.history_fingerprint_count;
+        if count == 0 || count > messages.len() {
+            return None;
+        }
+        let digest = messages
+            .iter()
+            .take(count)
+            .fold([0; 32], |digest, message| {
+                extend_fingerprint_digest(digest, message.fingerprint())
+            });
+        (digest == self.history_fingerprint_digest).then_some(count)
+    }
 }
 
 impl Drop for TodaySessionActor {
@@ -2344,6 +2503,20 @@ fn append_update(
         current.push_str(&delta);
         Some(delta)
     }
+}
+
+fn qualified_tool_name(namespace: Option<&str>, name: &str) -> String {
+    namespace
+        .map(|namespace| format!("{namespace}.{name}"))
+        .unwrap_or_else(|| name.to_owned())
+}
+
+fn extend_fingerprint_digest(previous: [u8; 32], fingerprint: [u8; 32]) -> [u8; 32] {
+    let mut digest = Sha256::new();
+    digest.update(b"today-codex-gateway/history-fingerprint/v1");
+    digest.update(previous);
+    digest.update(fingerprint);
+    digest.finalize().into()
 }
 
 fn conflicts(a: &Option<String>, b: &Option<String>) -> bool {
@@ -2508,6 +2681,97 @@ mod tests {
         };
         actor.state = ActorState::Streaming;
         (manager, actor, rx, dir)
+    }
+
+    #[tokio::test]
+    async fn history_fingerprint_window_stays_bounded() {
+        let (manager, mut actor, _, _dir) = test_actor();
+        actor.extend_history(
+            (0..30_000)
+                .map(|index| NormalizedMessage::new("user", format!("message-{index:020}")))
+                .collect(),
+        );
+        assert!(actor.history_fingerprints.len() <= HISTORY_FINGERPRINT_WINDOW);
+        assert_eq!(actor.history_fingerprint_count, 30_000);
+        manager.shutdown().await;
+    }
+
+    #[test]
+    fn tool_output_idempotency_key_includes_ordered_image_content() {
+        use crate::bridge::NormalizedImage;
+
+        let image = |sha256: &str| {
+            MessageImage::loaded(
+                NormalizedImage {
+                    filename: "result.png".into(),
+                    mime_type: "image/png".into(),
+                    bytes: axum::body::Bytes::from_static(b"png"),
+                    sha256: sha256.into(),
+                },
+                Some(4),
+            )
+        };
+        let first = ToolOutputItem {
+            call_id: "call-1".into(),
+            output: Value::String("same text".into()),
+            images: vec![image("red")],
+            is_error: false,
+        };
+        let second = ToolOutputItem {
+            images: vec![image("green")],
+            ..first.clone()
+        };
+        let first_key = ToolIdempotencyKey::new([&first], None, [0; 32]);
+        let second_key = ToolIdempotencyKey::new([&second], None, [0; 32]);
+        assert!(first_key != second_key);
+    }
+
+    #[tokio::test]
+    async fn full_history_replay_after_eviction_keeps_only_new_messages() {
+        let (manager, mut actor, _, _dir) = test_actor();
+        let original: Vec<_> = (0..9_000)
+            .map(|index| {
+                NormalizedMessage::new(
+                    if index % 2 == 0 { "user" } else { "assistant" },
+                    format!("message-{index}: {}", "x".repeat(128)),
+                )
+            })
+            .collect();
+        // Force both prompt-history eviction and eviction from the bounded
+        // recent-fingerprint window, while accumulating the prefix digest.
+        actor.extend_history(original[..4_500].to_vec());
+        actor.extend_history(original[4_500..].to_vec());
+        assert!(actor.history.len() < original.len());
+        assert_eq!(actor.history_fingerprints.len(), HISTORY_FINGERPRINT_WINDOW);
+        assert_eq!(actor.history_fingerprint_count, original.len());
+
+        let mut replay = original.clone();
+        replay.push(NormalizedMessage::new(
+            "user",
+            "new question after eviction",
+        ));
+        actor.drop_replayed_messages(&mut replay);
+        assert_eq!(replay.len(), 1, "evicted transcript must not be resent");
+        assert_eq!(replay[0].content, "new question after eviction");
+
+        let mut shortened = original[8_100..].to_vec();
+        shortened.push(NormalizedMessage::new(
+            "user",
+            "new question after eviction",
+        ));
+        actor.drop_replayed_messages(&mut shortened);
+        assert_eq!(
+            shortened.len(),
+            1,
+            "recent shortened overlap is still removed"
+        );
+
+        let mut edited = original;
+        edited[0].content.push_str("edited old turn");
+        let edited_len = edited.len();
+        actor.drop_replayed_messages(&mut edited);
+        assert_eq!(edited.len(), edited_len, "edited history is not a replay");
+        manager.shutdown().await;
     }
 
     #[tokio::test]

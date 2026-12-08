@@ -16,6 +16,7 @@ fn leased_device_binding_stays_inline_with_context_attachments() {
     let mapper = ToolMapper::new(
         &[NormalizedTool {
             name: "exec_command".into(),
+            namespace: None,
             kind: ToolKind::Function,
             description: "Run local commands".into(),
             parameters: serde_json::json!({"type": "object"}),
@@ -50,6 +51,7 @@ fn empty_catalog_policy_covers_text_and_pure_images() {
     image_only.images.push(fixture_image(None));
     let web_search = [NormalizedTool {
         name: "web_search".into(),
+        namespace: None,
         kind: ToolKind::WebSearch,
         description: String::new(),
         parameters: serde_json::Value::Null,

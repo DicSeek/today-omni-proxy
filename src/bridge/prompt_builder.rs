@@ -100,13 +100,21 @@ pub fn build_prompt(
         ToolChoiceSpec::Required => {
             prefix.push_str("\nCall at least one available tool before completing this task.")
         }
-        ToolChoiceSpec::Named(name) => {
-            if let Some(capability) = mapper.capability_id(name) {
+        ToolChoiceSpec::Named(reference) => {
+            if let Some(capability) =
+                mapper.capability_id_in(reference.namespace.as_deref(), &reference.name)
+            {
                 prefix.push_str(&format!("\nCall {capability} to perform this task."));
             } else if mapper.allow_cloud_web_search {
                 prefix.push_str("\nUse cloud web search for this task.");
             }
         }
+        ToolChoiceSpec::Allowed { required: true, .. } => {
+            prefix.push_str("\nCall at least one allowed tool before completing this task.")
+        }
+        ToolChoiceSpec::Allowed {
+            required: false, ..
+        } => {}
         ToolChoiceSpec::Auto => {}
     }
     let mut body = prefix.clone();
@@ -224,8 +232,20 @@ pub fn split_prompt(
 }
 
 pub fn truncate_tool_result(text: &str, max_bytes: usize) -> String {
+    truncate_tool_result_with_offsets(text, max_bytes, &[]).0
+}
+
+/// Truncates text while keeping media anchors attached to their surviving
+/// text positions. Anchors inside removed text move immediately after the
+/// omission marker; if the result has to collapse to a compact marker, all
+/// anchors move to its end in their original vector order.
+pub fn truncate_tool_result_with_offsets(
+    text: &str,
+    max_bytes: usize,
+    offsets: &[usize],
+) -> (String, Vec<usize>) {
     if text.len() <= max_bytes {
-        return text.to_owned();
+        return (text.to_owned(), offsets.to_vec());
     }
     let mut head = floor_boundary(text, max_bytes.saturating_mul(60) / 100);
     let mut tail = ceil_boundary(text, text.len() - max_bytes.saturating_mul(35) / 100);
@@ -239,11 +259,26 @@ pub fn truncate_tool_result(text: &str, max_bytes: usize) -> String {
         );
         let payload = head + text.len() - tail;
         if payload + notice.len() <= max_bytes {
-            return format!("{}{}{}", &text[..head], notice, &text[tail..]);
+            let result = format!("{}{}{}", &text[..head], notice, &text[tail..]);
+            let notice_end = head + notice.len();
+            let mapped = offsets
+                .iter()
+                .map(|&offset| {
+                    if offset <= head {
+                        offset
+                    } else if offset >= tail {
+                        notice_end + offset.saturating_sub(tail)
+                    } else {
+                        notice_end
+                    }
+                })
+                .collect();
+            return (result, mapped);
         }
         if payload == 0 {
             let compact = format!("…{}B/{}L", omitted.len(), lines);
-            return compact[..floor_boundary(&compact, max_bytes)].to_owned();
+            let result = compact[..floor_boundary(&compact, max_bytes)].to_owned();
+            return (result.clone(), vec![result.len(); offsets.len()]);
         }
         let keep = payload.saturating_sub(payload + notice.len() - max_bytes);
         let keep_head = keep.saturating_mul(60).div_ceil(95);
