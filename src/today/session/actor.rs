@@ -501,14 +501,12 @@ impl TodaySessionActor {
         }
         let model_unchanged = request.model.trim().is_empty()
             || self.accounts.resolve_model_id(&request.model) == self.model;
-        let instructions_unchanged = !(request.instructions_specified
-            || !request.instructions.is_empty())
-            || request.instructions == self.instructions;
+        let instructions_unchanged = request.instructions == self.instructions
+            || (!request.instructions_specified && request.instructions.is_empty());
         let tools_unchanged =
-            !(request.tools_specified || !request.tools.is_empty()) || request.tools == self.tools;
-        let choice_unchanged = !(request.tool_choice_specified
-            || request.tool_choice != ToolChoiceSpec::Auto)
-            || request.tool_choice == self.tool_choice;
+            request.tools == self.tools || (!request.tools_specified && request.tools.is_empty());
+        let choice_unchanged = request.tool_choice == self.tool_choice
+            || (!request.tool_choice_specified && request.tool_choice == ToolChoiceSpec::Auto);
         model_unchanged && instructions_unchanged && tools_unchanged && choice_unchanged
     }
 
