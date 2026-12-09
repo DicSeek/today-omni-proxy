@@ -1,0 +1,28 @@
+[graph]
+targets = ["x86_64-pc-windows-msvc", "x86_64-unknown-linux-gnu"]
+
+[advisories]
+# cargo-deny >= 0.16 denies vulnerabilities by default.
+yanked = "warn"
+ignore = [
+    # Maintenance notice only; migrate chrono to time in batch C.
+    { id = "RUSTSEC-2026-0543", reason = "chrono migration is tracked in batch C; no vulnerability exemption" },
+]
+
+[licenses]
+# GPL-3.0-only for this project and compatible dependency licenses.
+allow = [
+    "GPL-3.0-only", "MIT", "Apache-2.0", "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause", "BSD-3-Clause", "ISC", "Zlib", "Unicode-3.0",
+    "MPL-2.0", "CDLA-Permissive-2.0",
+]
+confidence-threshold = 0.8
+
+[bans]
+# Dependency deduplication is tracked in batch C.
+multiple-versions = "warn"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]

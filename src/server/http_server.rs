@@ -10,7 +10,7 @@ use std::{
 use axum::{
     Json, Router,
     extract::{DefaultBodyLimit, Request, State},
-    http::{StatusCode, header},
+    http::{HeaderMap, StatusCode, header},
     middleware::{self, Next},
     response::Response,
     routing::{get, post},
@@ -89,7 +89,13 @@ pub fn build_router(state: GatewayState) -> Router {
             "/",
             get(|| async { (StatusCode::FOUND, [(header::LOCATION, "/ui")]) }),
         )
-        .route("/health", get(health))
+        .route(
+            "/health",
+            get(health).layer(middleware::from_fn_with_state(
+                state.config.host,
+                guard_v1_host,
+            )),
+        )
         .route("/health/live", get(health_live))
         .route("/health/ready", get(health_ready))
         .nest("/v1", api)
@@ -102,6 +108,14 @@ async fn guard_v1_host(
     request: Request,
     next: Next,
 ) -> Result<Response, ApiError> {
+    if !request.headers().contains_key(header::HOST) {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "invalid_request_error",
+            "forbidden_host",
+            "Missing Host header",
+        ));
+    }
     if let Some(host_value) = request.headers().get(header::HOST) {
         let raw_host = host_value.to_str().map_err(|_| {
             ApiError::new(
@@ -128,25 +142,15 @@ async fn authenticate(
     request: Request,
     next: Next,
 ) -> Result<Response, ApiError> {
-    if let Some(expected) = expected {
-        let headers = request.headers();
-        let bearer = headers
-            .get(header::AUTHORIZATION)
-            .map(|value| value.as_bytes())
-            .and_then(|bytes| bytes.split_at_checked(7))
-            .filter(|(prefix, _)| prefix.eq_ignore_ascii_case(b"Bearer "))
-            .map(|(_, key)| key);
-        let api_key = headers.get("x-api-key").map(|value| value.as_bytes());
-        let valid = bearer.is_some_and(|key| matches_key(&expected, key))
-            | api_key.is_some_and(|key| matches_key(&expected, key));
-        if !valid {
-            return Err(ApiError::new(
-                StatusCode::UNAUTHORIZED,
-                "invalid_request_error",
-                "invalid_api_key",
-                "Missing or invalid gateway API key",
-            ));
-        }
+    if let Some(expected) = expected
+        && !has_valid_key(request.headers(), &expected)
+    {
+        return Err(ApiError::new(
+            StatusCode::UNAUTHORIZED,
+            "invalid_request_error",
+            "invalid_api_key",
+            "Missing or invalid gateway API key",
+        ));
     }
     Ok(next.run(request).await)
 }
@@ -158,6 +162,18 @@ pub(super) fn matches_key(expected: &[u8; 32], key: &[u8]) -> bool {
         difference |= black_box(expected ^ supplied);
     }
     difference == 0
+}
+
+pub(super) fn has_valid_key(headers: &HeaderMap, expected: &[u8; 32]) -> bool {
+    let bearer = headers
+        .get(header::AUTHORIZATION)
+        .map(|value| value.as_bytes())
+        .and_then(|bytes| bytes.split_at_checked(7))
+        .filter(|(prefix, _)| prefix.eq_ignore_ascii_case(b"Bearer "))
+        .map(|(_, key)| key);
+    let api_key = headers.get("x-api-key").map(|value| value.as_bytes());
+    bearer.is_some_and(|key| matches_key(expected, key))
+        | api_key.is_some_and(|key| matches_key(expected, key))
 }
 
 struct ReadinessSummary {
@@ -230,8 +246,25 @@ async fn health_ready(State(state): State<GatewayState>) -> (StatusCode, Json<Va
     )
 }
 
-async fn health(State(state): State<GatewayState>) -> Json<Value> {
+async fn health(State(state): State<GatewayState>, headers: HeaderMap) -> Json<Value> {
     let readiness = evaluate_readiness(&state);
+    let full = match state
+        .config
+        .api_key
+        .as_deref()
+        .filter(|key| !key.is_empty())
+    {
+        Some(key) => has_valid_key(&headers, &Sha256::digest(key.as_bytes()).into()),
+        None => state.config.host.is_loopback(),
+    };
+    if !full {
+        return Json(json!({
+            "status": "ok",
+            "live": true,
+            "ready": readiness.ready,
+            "active_sessions": state.sessions.session_count(),
+        }));
+    }
     let accounts: Vec<_> = state
         .sessions
         .accounts()

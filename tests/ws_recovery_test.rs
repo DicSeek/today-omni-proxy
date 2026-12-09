@@ -780,3 +780,51 @@ async fn wait_until(mut condition: impl FnMut() -> bool) {
     .await
     .expect("mock condition timed out");
 }
+
+#[tokio::test]
+async fn idle_websocket_keeps_pong_peer_and_closes_half_open_peer() {
+    use today_codex_gateway::today::ws_client::TodayWsClient;
+    let dir = tempfile::tempdir().unwrap();
+    let healthy = MockToday::start(Faults::default()).await;
+    let silent = MockToday::start(Faults {
+        ws_blackhole_after_hello: true,
+        ..Faults::default()
+    })
+    .await;
+    let mut config = healthy.config(dir.path());
+    config.heartbeat_interval_ms = 1_000;
+    let client = TodayWsClient::connect(
+        &config,
+        &TodayHttpClient::new(&config).unwrap(),
+        "seed-idle-probe",
+        "healthy-device",
+    )
+    .await
+    .unwrap();
+    let mut config = silent.config(dir.path());
+    config.heartbeat_interval_ms = 1_000;
+    let mut half_open = TodayWsClient::connect(
+        &config,
+        &TodayHttpClient::new(&config).unwrap(),
+        "seed-idle-probe",
+        "silent-device",
+    )
+    .await
+    .unwrap();
+    // Exercise the production 90s floor with real sockets, without a test-only timeout.
+    let start = tokio::time::Instant::now();
+    assert!(
+        tokio::time::timeout(Duration::from_secs(105), half_open.next_event())
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(start.elapsed() >= Duration::from_secs(89));
+    assert!(half_open.is_closed());
+    assert!(
+        !client.is_closed(),
+        "Pong frames must reset the read deadline"
+    );
+    assert!(healthy.audit().pings >= 3);
+    assert!(healthy.audit().heartbeats >= 3);
+}

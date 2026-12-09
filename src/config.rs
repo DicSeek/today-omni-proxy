@@ -442,6 +442,9 @@ impl GatewayConfig {
         if self.rebuild_hot_tail_bytes == 0 {
             return Err(invalid("REBUILD_HOT_TAIL_BYTES"));
         }
+        if self.tool_result_max_bytes == 0 {
+            return Err(invalid("TOOL_RESULT_MAX_BYTES"));
+        }
         if !(1..=10).contains(&self.rebuild_max_images) {
             return Err(invalid("REBUILD_MAX_IMAGES"));
         }
@@ -569,6 +572,23 @@ fn default_sources() -> BTreeMap<String, ConfigSource> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tool_result_limit_must_be_positive() {
+        let mut config = GatewayConfig {
+            tool_result_max_bytes: 0,
+            ..Default::default()
+        };
+        assert!(
+            config
+                .validate()
+                .unwrap_err()
+                .to_string()
+                .contains("TOOL_RESULT_MAX_BYTES")
+        );
+        config.tool_result_max_bytes = 1;
+        assert!(config.validate().is_ok());
+    }
 
     #[test]
     fn config_parse_error_keeps_location_and_redacts_secret() {

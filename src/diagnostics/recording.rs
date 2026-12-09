@@ -11,7 +11,7 @@ use std::{
     fs::{self, File, OpenOptions},
     io::{BufRead, BufReader, Write},
     path::{Path, PathBuf},
-    sync::{LazyLock, Mutex},
+    sync::{LazyLock, Mutex, OnceLock},
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -26,6 +26,23 @@ const RECORD_FILE: &str = "transport-shapes.jsonl";
 
 static SINKS: LazyLock<Mutex<BTreeMap<PathBuf, SinkState>>> =
     LazyLock::new(|| Mutex::new(BTreeMap::new()));
+
+// Configuration is fixed on first use; restart the process after changing it.
+static RECORDING_DIRECTORY: OnceLock<Option<PathBuf>> = OnceLock::new();
+
+fn recording_directory() -> Option<&'static Path> {
+    RECORDING_DIRECTORY
+        .get_or_init(|| {
+            if env::var("TODAY_GW_RECORD_FIXTURES").as_deref() != Ok("1") {
+                return None;
+            }
+            env::var("TODAY_GW_RECORD_FIXTURES_DIR")
+                .ok()
+                .filter(|directory| !directory.trim().is_empty())
+                .map(PathBuf::from)
+        })
+        .as_deref()
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Transport {
@@ -69,15 +86,9 @@ struct SinkState {
 /// must parse a frame before it can reach the recorder. Recording errors are ignored
 /// and never affect request handling.
 pub fn record_frame(transport: Transport, direction: Direction, endpoint: &str, payload: &Value) {
-    if env::var("TODAY_GW_RECORD_FIXTURES").as_deref() != Ok("1") {
-        return;
-    }
-    let Ok(directory) = env::var("TODAY_GW_RECORD_FIXTURES_DIR") else {
+    let Some(directory) = recording_directory() else {
         return;
     };
-    if directory.trim().is_empty() {
-        return;
-    }
 
     let envelope = json!({
         "schema_version": 1,
@@ -97,7 +108,7 @@ pub fn record_frame(transport: Transport, direction: Direction, endpoint: &str, 
     if line.len() > MAX_RECORD_BYTES {
         return;
     }
-    let _ = append_record(Path::new(&directory), &line);
+    let _ = append_record(directory, &line);
 }
 
 /// Produces a shape-only representation suitable for checked-in synthetic fixtures.

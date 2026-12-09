@@ -31,6 +31,10 @@ pub enum SecretStoreError {
     Io(String),
     #[error("invalid credential storage document")]
     Format,
+    #[error(
+        "凭据文件无法解析：{path}。请先停止网关，将该文件备份到安全位置，再移走原文件；重新登录或导入 Cookie 重建账号，设备记录将在下次连接时重建。备份可能含明文凭据，请勿公开。"
+    )]
+    Corrupt { path: String },
     #[error("credential protection is unavailable or failed")]
     Protection,
     #[cfg(windows)]
@@ -142,8 +146,17 @@ impl SecretStore {
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(error.into()),
         };
+        self.decode(&bytes).map(Some).map_err(|error| match error {
+            SecretStoreError::Format => SecretStoreError::Corrupt {
+                path: redact_text(&self.path.display().to_string()),
+            },
+            other => other,
+        })
+    }
+
+    fn decode<T: DeserializeOwned>(&self, bytes: &[u8]) -> Result<T, SecretStoreError> {
         let mut document: Value =
-            serde_json::from_slice(&bytes).map_err(|_| SecretStoreError::Format)?;
+            serde_json::from_slice(bytes).map_err(|_| SecretStoreError::Format)?;
         match document.get("storage").and_then(Value::as_str) {
             Some("plain-v1") => serde_json::from_value(
                 document
@@ -151,9 +164,8 @@ impl SecretStore {
                     .and_then(|object| object.remove("data"))
                     .ok_or(SecretStoreError::Format)?,
             )
-            .map(Some)
             .map_err(|_| SecretStoreError::Format),
-            Some("dpapi-v1") => self.load_protected(&document).map(Some),
+            Some("dpapi-v1") => self.load_protected(&document),
             _ => Err(SecretStoreError::Format),
         }
     }
@@ -302,6 +314,27 @@ pub(crate) mod dpapi {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn corrupt_storage_reports_recovery_without_document_contents() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("credentials.json");
+        let store = SecretStore::new(&path, StorageMode::Plain);
+        for bytes in [
+            "{private-credential",
+            r#"{"storage":"unknown","data":"private-credential"}"#,
+            r#"{"storage":"plain-v1"}"#,
+            r#"{"storage":"plain-v1","data":"private-credential"}"#,
+        ] {
+            fs::write(&path, bytes).unwrap();
+            let error = store.load::<Vec<String>>().unwrap_err().to_string();
+            assert!(error.contains(&redact_text(&path.display().to_string())));
+            assert!(error.contains("备份"));
+            assert!(error.contains("重新登录"));
+            assert!(!error.contains("private-credential"));
+            assert_eq!(fs::read_to_string(&path).unwrap(), bytes);
+        }
+    }
 
     #[test]
     fn plain_storage_replaces_atomically_and_round_trips() {
