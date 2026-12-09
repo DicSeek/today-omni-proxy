@@ -1,5 +1,36 @@
 # 更新日志
 
+## v1.1.2 — 2026-12-09
+
+完成批次 B 的传输、健康检查与运维加固。
+
+### WebSocket 稳定性
+
+- 经真实 Today 上游连续验证 Pong 与应用层 heartbeat ack 后，写出循环在每次心跳同时发送 RFC 6455 Ping，读循环在收到任意帧（含 Pong）时重置空闲截止时间。
+- 读空闲上限取 `max(3 × 心跳间隔 + 建连超时, 90 秒)`，超限关闭连接并交由既有重连逻辑处理；新增真实 90 秒半开连接回归测试。
+
+### 健康检查与 Host 安全
+
+- `/health` 挂载与 `/v1` 相同的 Host 白名单守卫，`/health`、`/v1/*`、`/ui/*` 在缺少 Host 或 Host 不可信时返回 403。
+- 配置 API Key 后，未鉴权的 `/health` 仅返回 `status`、`live`、`ready`、`active_sessions`；携带有效 Bearer 或 `x-api-key` 时返回完整账号明细。本地回环且未配置 Key 时保持完整输出；`/health/live`、`/health/ready` 行为不变。
+
+### 依赖与供应链
+
+- 新增 `deny.toml` 与 CI 依赖审计任务，使用锁定版本 `cargo-deny 0.22.3`；漏洞默认阻断，重复依赖与 yanked 版本维持告警。
+- 新增每周 Dependabot 配置监控 Cargo 与 GitHub Actions，并开启仓库 Dependabot alerts。
+
+### 运维与配置
+
+- Linux 版凭据以 `0600` 权限明文 JSON 落盘的提示输出到 stderr，`status --json` 仍保持可解析。
+- 凭据文件损坏时返回脱敏路径与备份、移走、重新登录的恢复步骤，不覆盖原文件。
+- 新增 `TOOL_RESULT_MAX_BYTES == 0` 配置校验，补齐 `DEVICE_ACQUIRE_WAIT_MS`、`REBUILD_HOT_TAIL_BYTES`、`REBUILD_MAX_IMAGES` 文档。
+- 录制目录环境变量改为进程内首次读取后缓存，消除每个 WS 帧的重复读取。
+
+### 验证
+
+- 本地 227 项测试通过，包含真实 90 秒半开连接回归、健康 Pong 保活、匿名/鉴权 health、缺 Host 与 CLI 凭据错误测试。
+- `cargo fmt`、`cargo clippy -D warnings`、`cargo deny check` 与严格 `tracejit-gate release` 均通过；Windows、Linux 与依赖审计 CI 全绿。
+
 ## v1.1.1 — 2026-12-09
 
 完成批次 A 的安全、稳定性和发布流程加固。
