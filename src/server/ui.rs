@@ -128,6 +128,13 @@ async fn ui_security_guard(
     request: Request,
     next: Next,
 ) -> Result<Response, UiError> {
+    if !request.headers().contains_key(header::HOST) {
+        return Err(UiError::new(
+            StatusCode::FORBIDDEN,
+            "forbidden_host",
+            "缺少 Host 头",
+        ));
+    }
     if let Some(host_value) = request.headers().get(header::HOST) {
         let raw_host = host_value
             .to_str()

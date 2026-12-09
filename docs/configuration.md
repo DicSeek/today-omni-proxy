@@ -43,3 +43,13 @@ and aliases can also be set with `TODAY_GW_DEFAULT_MODEL`, `TODAY_GW_FALLBACK_UN
 
 The admin UI can report each effective setting's source (`default`, `file`, `env`, `env_legacy`, or
 `cli`) without exposing secret values.
+
+## Device and rebuild limits
+
+| Environment suffix | TOML key | Default | Meaning |
+| --- | --- | --- | --- |
+| `DEVICE_ACQUIRE_WAIT_MS` | `device_acquire_wait_ms` | `30000` | Maximum milliseconds to wait for an available device slot. |
+| `REBUILD_HOT_TAIL_BYTES` | `rebuild_hot_tail_bytes` | `24576` | Byte budget retained during context rebuild; must be greater than zero. |
+| `REBUILD_MAX_IMAGES` | `rebuild_max_images` | `2` | Number of recent images retained during rebuild; range 1–10. |
+
+`TOOL_RESULT_MAX_BYTES` controls the per-result truncation budget and must be greater than zero.

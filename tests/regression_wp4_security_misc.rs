@@ -228,3 +228,106 @@ async fn health_live_and_ready_reflect_account_and_slot_availability() {
 
     gw.server.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn health_details_require_key_when_configured_and_trusted_host() {
+    for host in ["127.0.0.1", "0.0.0.0"] {
+        let gw = Gateway::configure(Scenario::Simple, "private-account", |cfg| {
+            cfg.api_key = Some("health-test-key".into());
+            cfg.host = host.parse().unwrap();
+        })
+        .await;
+        for key in [None, Some("wrong-key")] {
+            let mut request = gw.client.get(gw.url("/health"));
+            if let Some(key) = key {
+                request = request.bearer_auth(key);
+            }
+            let response = request.send().await.unwrap();
+            assert_eq!(response.status().as_u16(), 200);
+            let body: Value = response.json().await.unwrap();
+            let fields = body.as_object().unwrap();
+            assert_eq!(fields.len(), 4);
+            for key in ["status", "live", "ready", "active_sessions"] {
+                assert!(fields.contains_key(key));
+            }
+        }
+        for (header, value) in [
+            ("authorization", "bEaReR health-test-key"),
+            ("x-api-key", "health-test-key"),
+        ] {
+            let response = gw
+                .client
+                .get(gw.url("/health"))
+                .header(header, value)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status().as_u16(), 200);
+            let body: Value = response.json().await.unwrap();
+            assert_eq!(body["accounts"].as_array().unwrap().len(), 1);
+            assert!(body["accounts"][0]["account_id"].is_string());
+            assert!(body["version"].is_string());
+        }
+        let response = gw
+            .client
+            .get(gw.url("/health"))
+            .header("host", "evil.example")
+            .bearer_auth("health-test-key")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status().as_u16(), 403);
+        for path in ["/health/live", "/health/ready"] {
+            assert_eq!(
+                gw.client
+                    .get(gw.url(path))
+                    .header("host", "evil.example")
+                    .send()
+                    .await
+                    .unwrap()
+                    .status()
+                    .as_u16(),
+                200
+            );
+        }
+        gw.server.shutdown().await.unwrap();
+    }
+    let gw = Gateway::start(Scenario::Simple).await;
+    for host in ["localhost", "127.0.0.1", "[::1]"] {
+        let body: Value = gw
+            .client
+            .get(gw.url("/health"))
+            .header("host", host)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(body["accounts"].is_array());
+    }
+    gw.server.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn missing_host_is_forbidden_on_health_api_and_ui() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let gw = Gateway::start(Scenario::Simple).await;
+    for path in ["/health", "/v1/models", "/ui", "/ui/api/config"] {
+        let mut socket = tokio::net::TcpStream::connect(gw.server.address)
+            .await
+            .unwrap();
+        socket
+            .write_all(format!("GET {path} HTTP/1.0\r\nConnection: close\r\n\r\n").as_bytes())
+            .await
+            .unwrap();
+        let mut response = String::new();
+        tokio::time::timeout(Duration::from_secs(5), socket.read_to_string(&mut response))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(response.starts_with("HTTP/1.0 403"), "{path}: {response}");
+        assert!(response.contains("forbidden_host"));
+    }
+    gw.server.shutdown().await.unwrap();
+}

@@ -1,5 +1,7 @@
 # Local sanitized frame recording
 
+Recording environment variables are cached on first use. Restart the process after changing either variable.
+
 Transport shape recording is a development aid for reproducing protocol structure. It is disabled by default. Enable it only in a local development session by setting both variables before starting the gateway:
 
 ```powershell

@@ -1030,6 +1030,7 @@ async fn health_models_and_routes_use_safe_account_data_and_local_authentication
     let response = gateway
         .client
         .get(gateway.url("/health"))
+        .bearer_auth(key)
         .send()
         .await
         .unwrap();

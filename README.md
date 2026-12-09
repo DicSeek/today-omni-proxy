@@ -14,7 +14,7 @@
 
 ## 编译与发布
 
-安装 Rust 1.89 或更高版本的 Rust 工具链，在工程目录运行：
+安装仓库锁定的 Rust 1.100.0 工具链，在工程目录运行：
 
 ```powershell
 cargo build --release
@@ -44,7 +44,7 @@ today-gw import-desktop --label work
 today-gw import-desktop --app-data-dir "$env:APPDATA\Today CN" --label work
 ```
 
-Windows 下凭据通过当前用户 DPAPI 加密保存。默认目录为 `%LOCALAPPDATA%\today-codex-gateway`。要为多个命令指定同一个目录，可在 PowerShell 会话中设置 `$env:TODAY_GW_DATA_DIR`。
+Linux 版凭据以 `0600` 权限明文 JSON 落盘，未使用 DPAPI 加密；请保护数据目录及备份。Windows 下凭据通过当前用户 DPAPI 加密保存。默认目录为 `%LOCALAPPDATA%\today-codex-gateway`。要为多个命令指定同一个目录，可在 PowerShell 会话中设置 `$env:TODAY_GW_DATA_DIR`。
 
 ```powershell
 # 查看缓存状态，或联网刷新额度和模型目录
@@ -69,7 +69,7 @@ today-gw serve --open-ui
 today-gw serve --host 127.0.0.1 --port 8787 --data-dir '<数据目录>'
 ```
 
-`serve` 也接受 `--api-key`。启用鉴权后，`/v1/*` 接受 `Authorization: Bearer <key>` 或 `x-api-key: <key>`。**安全约束**：当绑定非回环地址（非 `127.0.0.1` / `localhost` / `::1`）时必须配置 `API_KEY`，否则拒绝启动；`/v1/*` 与 `/ui/*` 均启用 Host 白名单守卫防 DNS rebinding。`/health`、`/health/live`、`/health/ready` 可直接查询。按 `Ctrl+C` 停机时，网关关闭活跃会话、停止 JWT 预刷新并释放设备槽位。
+`serve` 也接受 `--api-key`。启用鉴权后，`/v1/*` 接受 `Authorization: Bearer <key>` 或 `x-api-key: <key>`。**安全约束**：当绑定非回环地址（非 `127.0.0.1` / `localhost` / `::1`）时必须配置 `API_KEY`，否则拒绝启动；`/v1/*`、`/ui/*` 与 `/health` 均启用 Host 白名单守卫防 DNS rebinding，缺少 Host 或非授权 Host 返回 403。配置 API Key 后，未鉴权的 `/health` 仅返回基础状态字段，有效 Key 才返回账号明细。`/health/live`、`/health/ready` 可直接查询。按 `Ctrl+C` 停机时，网关关闭活跃会话、停止 JWT 预刷新并释放设备槽位。
 
 账号池持久化（`accounts.json`）已支持跨进程文件锁合并与约 2 秒周期的自动热加载，通过 CLI 或管理页增删账号无需重启 `serve` 即可生效。
 
@@ -143,6 +143,9 @@ codex -c model_provider=today -c model=deepseek-v4.1-flash
 | `SESSION_IDLE_TTL_MS` / `TURN_TIMEOUT_MS` / `WS_CONNECT_TIMEOUT_MS` | `1800000` / `300000` / `15000` | 会话空闲、单轮和建连超时 |
 | `ATTACHMENT_THRESHOLD_BYTES` / `TOOL_RESULT_MAX_BYTES` | `65536` / `122880` | 上游上下文附件阈值和单条工具结果裁剪上限 |
 | `MAX_DEVICES_PER_ACCOUNT` | `3` | 每个账号的设备槽位上限 |
+| `DEVICE_ACQUIRE_WAIT_MS` | `30000` | 等待可用设备槽位的最长毫秒数 |
+| `REBUILD_HOT_TAIL_BYTES` | `24576` | 重建上下文的热尾部字节预算，必须大于 0 |
+| `REBUILD_MAX_IMAGES` | `2` | 重建时保留的历史图片窗口，范围 1–10 |
 | `UPSTREAM_RPM` / `UPSTREAM_QPS` | `60` / `2` | 网关进程共享的上游请求速率预算，取两者更严格限制 |
 | `UPSTREAM_TPM` / `UPSTREAM_OUTPUT_TOKEN_RESERVE` | `2000000` / `4096` | 进程共享的一分钟滑窗预算。文本、上下文附件和 WebSocket 工具结果按 ASCII 字节数除以 4、非 ASCII 字节数除以 2，分别向上取整后相加。发送消息时，上下文文件引用按每个 4096、图片按每张 2048 计入预算。发送消息或工具结果时再加输出预留。单个请求的预估 token 数超过上限时返回 HTTP 400。滑窗预算暂时不足时返回 HTTP 429，并附带 `Retry-After` |
 | `UPSTREAM_MAX_CONCURRENT` / `UPSTREAM_JITTER_MS` | `4` / `250` | 上游请求全局并发上限与请求抖动范围 |
@@ -179,3 +182,12 @@ codex -c model_provider=today -c model=deepseek-v4.1-flash
 | 配额不足或冷却 | 用 `status --refresh-quota --json` 检查额度进度、重置时间与账号状态；若是本地 1 分钟滑窗 TPM 暂满导致的 `429 rate_limit_exceeded`，按 `Retry-After` 等待或调大 `UPSTREAM_TPM`。 |
 | 工具无回调或超时 | 运行 `probe-tools --account <标签> --model <模型> --timeout-sec 10 --json`，按报告中的失败阶段检查 JWT、设备注册、WebSocket 或工具结果回传。 |
 | 流式请求失败 | 检查 Responses 的 `response.failed` 或 Chat SSE 中的 `error`。`/health` 可确认网关及账号池状态。 |
+
+`/health` 的 Host 白名单允许 `localhost`、`127.0.0.1`、`[::1]` 和配置的绑定 IP。
+未配置 API Key 且绑定回环时保持完整输出；配置 Key 后，匿名或错误 Key 请求仅返回
+`status`、`live`、`ready`、`active_sessions`，使用有效的 `Authorization: Bearer <key>`
+或 `x-api-key: <key>` 才返回 `accounts` 等明细。
+
+凭据文件损坏时，错误会给出脱敏路径和恢复步骤。先停止网关并将原文件备份到安全位置，
+再移走损坏文件；重新登录或导入 Cookie 重建账号，设备记录在后续连接时重建。
+`TOOL_RESULT_MAX_BYTES` 必须大于 0。

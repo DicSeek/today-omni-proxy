@@ -16,6 +16,7 @@ use axum::{
     routing::{get, post, put},
 };
 use chrono::Utc;
+use futures_util::SinkExt;
 use serde_json::{Value, json};
 use today_codex_gateway::{
     config::GatewayConfig,
@@ -54,6 +55,7 @@ pub enum Scenario {
 
 #[derive(Clone, Default)]
 pub struct Faults {
+    pub ws_blackhole_after_hello: bool,
     pub scenario: Scenario,
     pub message_delay_ms: u64,
     pub exchange_delay_ms: Option<u64>,
@@ -99,6 +101,7 @@ pub struct Audit {
     pub ws_opened: usize,
     pub ws_closed: usize,
     pub heartbeats: usize,
+    pub pings: usize,
     pub progress: Vec<String>,
     pub acknowledgements: Vec<String>,
     pub received: Vec<String>,
@@ -927,7 +930,12 @@ async fn ws_loop(mut socket: WebSocket, state: MockState, device: String) {
                 }
                 None => break,
             },
-            frame = socket.recv() => match frame {
+            frame = socket.recv(), if !state.faults.ws_blackhole_after_hello => match frame {
+                Some(Ok(Message::Ping(_))) => {
+                    state.data.lock().unwrap().audit.pings += 1;
+                    // Flush the protocol's automatic Pong even with no application traffic.
+                    if socket.flush().await.is_err() { break; }
+                }
                 Some(Ok(Message::Text(text))) => {
                     let frame: Value = serde_json::from_str(&text).unwrap();
                     handle_client_frame(&state, &device, frame);

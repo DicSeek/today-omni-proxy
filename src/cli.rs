@@ -590,6 +590,10 @@ async fn status(
     refresh_quota: bool,
     json: bool,
 ) -> anyhow::Result<ExitCode> {
+    #[cfg(not(windows))]
+    eprintln!(
+        "提示：Linux 版凭据以 0600 权限明文 JSON 落盘，未使用 DPAPI 加密。请保护数据目录及备份。"
+    );
     let accounts = AccountPool::open(config, StorageMode::Auto)?;
     let devices = DevicePool::open(config, StorageMode::Auto)?;
     let mut errors = std::collections::HashMap::new();

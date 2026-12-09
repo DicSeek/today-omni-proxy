@@ -686,6 +686,8 @@ async fn ws_writer(
                     .await.is_ok_and(|result| result.is_ok()) { return; }
             }
             _ = ticks.tick() => {
+                if !tokio::time::timeout(limit, sink.send(Message::Ping(Vec::new().into())))
+                    .await.is_ok_and(|result| result.is_ok()) { return; }
                 if !tokio::time::timeout(limit, sink.send(heartbeat.clone()))
                     .await.is_ok_and(|result| result.is_ok()) { return; }
             }
@@ -869,6 +871,13 @@ impl TodayWsClient {
         let (sink, mut source) = socket.split();
         let heartbeat = Duration::from_millis(config.heartbeat_interval_ms.max(1));
         let limit = Duration::from_millis(config.ws_connect_timeout_ms);
+        let read_idle = Duration::from_millis(
+            config
+                .heartbeat_interval_ms
+                .saturating_mul(3)
+                .saturating_add(config.ws_connect_timeout_ms)
+                .max(90_000),
+        );
         let heartbeat_frame =
             text_frame(&json!({"type": "device.heartbeat", "deviceId": device_id}));
         let jwt_secret = jwt.to_owned();
@@ -884,7 +893,19 @@ impl TodayWsClient {
                 limit,
             );
             let receiver = async move {
-                while let Some(Ok(frame)) = source.next().await {
+                loop {
+                    // Restart the deadline on every received frame, including Pong.
+                    let frame = match tokio::time::timeout(read_idle, source.next()).await {
+                        Ok(Some(Ok(frame))) => frame,
+                        Ok(_) => return,
+                        Err(_) => {
+                            tracing::warn!(
+                                idle_ms = read_idle.as_millis(),
+                                "Today WebSocket read idle timeout"
+                            );
+                            return;
+                        }
+                    };
                     match frame {
                         Message::Text(text) => {
                             if text.len() > MAX_WS_FRAME_BYTES {
@@ -1413,9 +1434,20 @@ mod tests {
                     .await
                     .unwrap();
             }
-            while let Some(Ok(ServerMessage::Text(text))) = socket.recv().await {
-                if observe.send(serde_json::from_str(&text).unwrap()).is_err() {
-                    break;
+            while let Some(Ok(message)) = socket.recv().await {
+                match message {
+                    ServerMessage::Text(text) => {
+                        if observe.send(serde_json::from_str(&text).unwrap()).is_err() {
+                            break;
+                        }
+                    }
+                    ServerMessage::Ping(payload) => {
+                        if socket.send(ServerMessage::Pong(payload)).await.is_err() {
+                            break;
+                        }
+                    }
+                    ServerMessage::Close(_) => break,
+                    _ => {}
                 }
             }
         }
@@ -1569,6 +1601,7 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(2), async {
             for expected in [
                 Message::Pong(b"ping".to_vec().into()),
+                Message::Ping(Vec::new().into()),
                 heartbeat,
                 tool,
                 text_frame(&json!({"type": "client.received", "originId": 0})),
