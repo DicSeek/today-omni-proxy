@@ -1,5 +1,12 @@
 use reqwest::header::{HeaderMap, HeaderValue};
 
+// Protocol provenance:
+// - These paths are the gateway's current client contract; the mock upstream in
+//   tests/common/mock_today_server.rs mirrors the exercised routes and payload flow.
+// - The repository has no live-capture fixture for these endpoints, so paths
+//   should be rechecked when Today changes its client protocol.
+// - Missing or malformed response fields are handled by operation-specific
+//   decoders in auth.rs, account_pool.rs, http_client.rs, and ws_client.rs.
 pub const SEND_OTP: &str = "/api/auth/phone-number/send-otp";
 pub const VERIFY_OTP: &str = "/api/auth/phone-number/verify";
 pub const TOKEN: &str = "/api/token";
@@ -14,6 +21,10 @@ pub const CONVERSATION_MESSAGES: &str = "/v1/conversations/messages";
 pub const MODEL_OPTION: &str = "/v1/pricing/model-option";
 pub const PRICING_STATUS: &str = "/v1/pricing/status";
 pub const PRICING_RESETS: &str = "/v1/pricing/resets";
+// Protocol provenance:
+// - `x-client-capabilities` is emitted by `request_headers`; its exact local
+//   value is asserted by the HTTP-client unit test, not verified by a live capture.
+// - No partial-value fallback is applied because the client sends one header.
 pub const CLIENT_CAPABILITIES: &str = "chat.automation_card.v1,chat.brief_card.v1,chat.browser.v1,chat.connector_automation_card.v1,chat.connector_auth_card.v1,chat.follow_up_recommendations.v1,chat.qa_single_select.immediate.v1,chat.qa_cardflow_single.v1,chat.message_reactions.unicode.v1,connectors.account_management.v1,pricing.cn_usage_locked_recovery.v1";
 
 pub const MODEL_CATALOG: [(&str, &str); 3] = [

@@ -134,7 +134,7 @@ async fn local_tpm_distinguishes_oversized_requests_from_window_exhaustion() {
     assert!((1..=60).contains(&retry_after));
     let body: Value = response.json().await.unwrap();
     assert_eq!(body["error"]["type"], "rate_limit_error");
-    assert_eq!(body["error"]["code"], "rate_limit_exceeded");
+    assert_eq!(body["error"]["code"], "local_tpm_limit_exceeded");
     assert_eq!(gateway.mock.audit().requests.len(), 1);
     gateway.server.shutdown().await.unwrap();
 }

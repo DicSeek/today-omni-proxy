@@ -1,15 +1,21 @@
 use std::{
+    fs,
+    fs::OpenOptions,
     io::{self, IsTerminal, Write},
     net::IpAddr,
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::ExitCode,
     time::Duration,
 };
 
 use clap::{Parser, Subcommand, error::ErrorKind};
+#[cfg(windows)]
+use serde::Deserialize;
 use serde::Serialize;
+#[cfg(windows)]
+use sha2::{Digest, Sha256};
 use today_codex_gateway::{
-    config::GatewayConfig,
+    config::{ConfigSource, GatewayConfig},
     diagnostics::probe_tools::{PROBE_TIMEOUT, run_probe_tools_with_options},
     security::{redact::redact_text, secret_store::StorageMode},
     server::{GatewayState, bind_listener, display_host, serve_listener},
@@ -22,6 +28,13 @@ use today_codex_gateway::{
         device_pool::DevicePool,
         session_actor::SessionManager,
     },
+};
+use toml_edit::{DocumentMut, Item, Table, value};
+#[cfg(windows)]
+use windows_sys::Win32::{
+    Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE},
+    Storage::FileSystem::{MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW},
+    System::Threading::CreateMutexW,
 };
 
 #[derive(Parser)]
@@ -98,6 +111,8 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Preview and optionally install the local gateway provider in Codex CLI configuration.
+    InitCodex,
 }
 
 pub async fn run() -> ExitCode {
@@ -135,7 +150,11 @@ pub async fn run() -> ExitCode {
 }
 
 async fn execute(command: Option<Command>) -> anyhow::Result<ExitCode> {
-    let config = GatewayConfig::from_env()?;
+    let cli_data_dir = match command.as_ref() {
+        Some(Command::Serve { data_dir, .. }) => data_dir.as_deref(),
+        _ => None,
+    };
+    let config = GatewayConfig::from_env_with_cli_data_dir(cli_data_dir)?;
     let Some(command) = command else {
         serve_gateway(config, None, None, None, None, true).await?;
         return Ok(ExitCode::SUCCESS);
@@ -223,6 +242,7 @@ async fn execute(command: Option<Command>) -> anyhow::Result<ExitCode> {
                 ExitCode::FAILURE
             });
         }
+        Command::InitCodex => init_codex(&config)?,
     }
     Ok(ExitCode::SUCCESS)
 }
@@ -239,6 +259,303 @@ fn read_input(input: Option<String>, prompt: &str) -> anyhow::Result<String> {
     let value = value.trim();
     anyhow::ensure!(!value.is_empty(), "缺少必填输入");
     Ok(value.to_owned())
+}
+
+struct CodexConfigChange {
+    key: &'static str,
+    had_value: bool,
+    new_value: Option<String>,
+}
+
+fn init_codex(config: &GatewayConfig) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        io::stdin().is_terminal() && io::stderr().is_terminal(),
+        "init-codex requires an interactive terminal so you can review and confirm the changes"
+    );
+    let home =
+        dirs::home_dir().ok_or_else(|| anyhow::anyhow!("cannot locate the home directory"))?;
+    let target = home.join(".codex").join("config.toml");
+    let original_bytes = match fs::read(&target) {
+        Ok(bytes) => Some(bytes),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error.into()),
+    };
+    let original_text = match original_bytes.as_deref() {
+        Some(bytes) => std::str::from_utf8(bytes)
+            .map_err(|_| anyhow::anyhow!("Codex config.toml is not valid UTF-8"))?,
+        None => "",
+    };
+    let (updated, changes) = prepare_codex_config(original_text, config)?;
+    if changes.is_empty() {
+        println!("Codex 的 Today 网关配置已是最新，无需修改。");
+        return Ok(());
+    }
+
+    print_codex_config_diff(&target, &changes);
+    if original_bytes.is_none() {
+        eprintln!("目标文件当前不存在；确认后将创建该文件。");
+    }
+    eprint!("确认应用并写入？[y/N] ");
+    io::stderr().flush()?;
+    let mut answer = String::new();
+    io::stdin().read_line(&mut answer)?;
+    if !matches!(answer.trim(), "y" | "Y") {
+        println!("未修改 Codex 配置。");
+        return Ok(());
+    }
+
+    let current_bytes = match fs::read(&target) {
+        Ok(bytes) => Some(bytes),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error.into()),
+    };
+    anyhow::ensure!(
+        current_bytes == original_bytes,
+        "Codex config.toml changed during review; no write was made. Run init-codex again to review the new contents."
+    );
+
+    let parent = target
+        .parent()
+        .ok_or_else(|| anyhow::anyhow!("cannot determine the Codex config directory"))?;
+    fs::create_dir_all(parent)?;
+    if let Some(original) = original_bytes.as_deref() {
+        let backup = write_timestamped_backup(&target, original)?;
+        println!("原配置已备份至 {}", backup.display());
+    }
+    write_atomically(&target, updated.as_bytes())?;
+    println!("已更新 {}", target.display());
+    if config.api_key.is_some() {
+        println!("Codex 使用 TODAY_GW_API_KEY；请在启动 Codex 的终端中设置该变量。");
+    }
+    Ok(())
+}
+
+fn prepare_codex_config(
+    original: &str,
+    config: &GatewayConfig,
+) -> anyhow::Result<(String, Vec<CodexConfigChange>)> {
+    let mut document = original.parse::<DocumentMut>().map_err(|_| {
+        anyhow::anyhow!("Codex config.toml contains invalid TOML; no changes were made")
+    })?;
+
+    let providers = document
+        .as_table_mut()
+        .entry("model_providers")
+        .or_insert(Item::Table(Table::new()))
+        .as_table_mut()
+        .ok_or_else(|| anyhow::anyhow!("model_providers must be a TOML table"))?;
+    let provider = providers
+        .entry("today")
+        .or_insert(Item::Table(Table::new()))
+        .as_table_mut()
+        .ok_or_else(|| anyhow::anyhow!("model_providers.today must be a TOML table"))?;
+
+    let base_url = format!(
+        "{}/v1",
+        local_ui_url(config.host, config.port)
+            .strip_suffix("/ui")
+            .expect("local UI URL has the expected suffix")
+    );
+    let env_key = match (config.api_key.is_some(), config.source_for("api_key")) {
+        (true, ConfigSource::EnvLegacy) => Some("TODAY_API_KEY".to_owned()),
+        (true, _) => Some("TODAY_GW_API_KEY".to_owned()),
+        (false, _) => None,
+    };
+
+    let mut changes = Vec::new();
+    set_provider_value(
+        provider,
+        "name",
+        value("Today AI Local Gateway"),
+        &mut changes,
+    )?;
+    set_provider_value(provider, "base_url", value(base_url), &mut changes)?;
+    set_provider_value(provider, "wire_api", value("responses"), &mut changes)?;
+    set_provider_value(provider, "requires_openai_auth", value(false), &mut changes)?;
+    if let Some(env_key) = env_key {
+        set_provider_value(provider, "env_key", value(env_key), &mut changes)?;
+    } else if provider.remove("env_key").is_some() {
+        changes.push(CodexConfigChange {
+            key: "env_key",
+            had_value: true,
+            new_value: None,
+        });
+    }
+
+    Ok((document.to_string(), changes))
+}
+
+fn set_provider_value(
+    provider: &mut Table,
+    key: &'static str,
+    mut next: Item,
+    changes: &mut Vec<CodexConfigChange>,
+) -> anyhow::Result<()> {
+    let current = provider.get(key);
+    let already_matches =
+        current.is_some_and(|current| match (next.as_value(), current.as_value()) {
+            (Some(next), Some(current)) => {
+                next.as_str()
+                    .zip(current.as_str())
+                    .is_some_and(|(a, b)| a == b)
+                    || next
+                        .as_bool()
+                        .zip(current.as_bool())
+                        .is_some_and(|(a, b)| a == b)
+            }
+            _ => false,
+        });
+    if already_matches {
+        return Ok(());
+    }
+
+    if let Some(current) = current {
+        let current_value = current
+            .as_value()
+            .ok_or_else(|| anyhow::anyhow!("model_providers.today.{key} must be a TOML value"))?;
+        let next_value = next
+            .as_value_mut()
+            .expect("provider values are created as TOML scalar values");
+        *next_value.decor_mut() = current_value.decor().clone();
+    }
+
+    let display_value = next.to_string();
+    let had_value = current.is_some();
+    if let Some(current) = provider.get_mut(key) {
+        *current = next;
+    } else {
+        provider.insert(key, next);
+    }
+    changes.push(CodexConfigChange {
+        key,
+        had_value,
+        new_value: Some(display_value),
+    });
+    Ok(())
+}
+
+fn print_codex_config_diff(target: &Path, changes: &[CodexConfigChange]) {
+    let color = io::stdout().is_terminal();
+    println!("--- {} ([model_providers.today])", target.display());
+    println!("+++ proposed ([model_providers.today])");
+    println!("@@ provider fields @@");
+    for change in changes {
+        if change.had_value {
+            let line = format!("- {} = <existing value hidden>", change.key);
+            if color {
+                println!("\x1b[31m{line}\x1b[0m");
+            } else {
+                println!("{line}");
+            }
+        }
+        if let Some(value) = &change.new_value {
+            let line = format!("+ {} = {}", change.key, value);
+            if color {
+                println!("\x1b[32m{line}\x1b[0m");
+            } else {
+                println!("{line}");
+            }
+        }
+    }
+}
+
+fn write_timestamped_backup(target: &Path, bytes: &[u8]) -> std::io::Result<PathBuf> {
+    let timestamp = chrono::Utc::now().format("%Y%m%d-%H%M%S-%6f");
+    let base = format!("config.toml.bak.{timestamp}");
+    let parent = target
+        .parent()
+        .ok_or_else(|| std::io::Error::other("cannot determine backup directory"))?;
+    for suffix in 0..1000_u16 {
+        let file_name = if suffix == 0 {
+            base.clone()
+        } else {
+            format!("{base}-{suffix}")
+        };
+        let backup = parent.join(file_name);
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&backup)
+        {
+            Ok(mut file) => {
+                if let Err(error) = file.write_all(bytes).and_then(|()| file.sync_all()) {
+                    let _ = fs::remove_file(&backup);
+                    return Err(error);
+                }
+                return Ok(backup);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    Err(std::io::Error::other(
+        "could not allocate a unique backup filename",
+    ))
+}
+
+fn write_atomically(target: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let parent = target
+        .parent()
+        .ok_or_else(|| std::io::Error::other("cannot determine config directory"))?;
+    let file_name = target
+        .file_name()
+        .ok_or_else(|| std::io::Error::other("config path has no file name"))?;
+    let mut last_error = None;
+    for suffix in 0..100_u16 {
+        let temp_name = format!(
+            "{}.{}.{}.tmp",
+            file_name.to_string_lossy(),
+            std::process::id(),
+            suffix
+        );
+        let temp = parent.join(temp_name);
+        let mut file = match OpenOptions::new().write(true).create_new(true).open(&temp) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        };
+        if let Err(error) = file.write_all(bytes).and_then(|()| file.sync_all()) {
+            let _ = fs::remove_file(&temp);
+            return Err(error);
+        }
+        drop(file);
+        if let Err(error) = replace_file(&temp, target) {
+            let _ = fs::remove_file(&temp);
+            last_error = Some(error);
+            break;
+        }
+        return Ok(());
+    }
+    Err(last_error.unwrap_or_else(|| std::io::Error::other("could not allocate a temporary file")))
+}
+
+#[cfg(windows)]
+fn replace_file(source: &Path, destination: &Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+
+    let source: Vec<u16> = source.as_os_str().encode_wide().chain(Some(0)).collect();
+    let destination: Vec<u16> = destination
+        .as_os_str()
+        .encode_wide()
+        .chain(Some(0))
+        .collect();
+    let result = unsafe {
+        MoveFileExW(
+            source.as_ptr(),
+            destination.as_ptr(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    };
+    if result == 0 {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(not(windows))]
+fn replace_file(source: &Path, destination: &Path) -> std::io::Result<()> {
+    fs::rename(source, destination)
 }
 
 async fn save_account(
@@ -379,22 +696,43 @@ async fn serve_gateway(
 ) -> anyhow::Result<()> {
     if let Some(host) = host {
         config.host = host;
+        config
+            .config_sources
+            .insert("host".into(), ConfigSource::Cli);
     }
     if let Some(port) = port {
         config.port = port;
+        config
+            .config_sources
+            .insert("port".into(), ConfigSource::Cli);
     }
     if let Some(key) = api_key {
         config.api_key = (!key.is_empty()).then_some(key);
+        config
+            .config_sources
+            .insert("api_key".into(), ConfigSource::Cli);
     }
     if let Some(dir) = data_dir {
         config.data_dir = dir;
+        config
+            .config_sources
+            .insert("data_dir".into(), ConfigSource::Cli);
     }
     config.validate()?;
+    let instance_lock = match acquire_instance_lock(&config.data_dir)? {
+        InstanceAcquisition::Acquired(lock) => lock,
+        InstanceAcquisition::AlreadyRunning(info_path) => {
+            let ui_url = existing_instance_ui_url(&info_path, &config);
+            open_browser(&ui_url);
+            return Ok(());
+        }
+    };
     let sessions = SessionManager::open(config.clone(), StorageMode::Auto)?;
     let state = GatewayState::new(config.clone(), sessions);
     let listener = bind_listener(&config).await?;
     let addr = listener.local_addr()?;
-    let ui_url = format!("http://{}:{}/ui", display_host(addr.ip()), addr.port());
+    let ui_url = local_ui_url(addr.ip(), addr.port());
+    instance_lock.write_info(addr.ip(), addr.port())?;
     println!("Today AI 本地网关已启动：http://{addr}");
     println!("本地管理页：{ui_url}");
     println!("按 Ctrl+C 停止网关并退出。");
@@ -404,6 +742,134 @@ async fn serve_gateway(
     }
     serve_listener(listener, state, shutdown_signal()).await?;
     Ok(())
+}
+
+enum InstanceAcquisition {
+    Acquired(InstanceLock),
+    #[cfg(windows)]
+    AlreadyRunning(PathBuf),
+}
+
+#[cfg(windows)]
+#[derive(Serialize, Deserialize)]
+struct InstanceInfo {
+    host: IpAddr,
+    port: u16,
+}
+
+#[cfg(windows)]
+struct InstanceLock {
+    handle: HANDLE,
+    info_path: PathBuf,
+}
+
+#[cfg(not(windows))]
+struct InstanceLock;
+
+/// The named mutex is only enabled on Windows; other platforms retain their existing bind behavior.
+fn acquire_instance_lock(data_dir: &Path) -> anyhow::Result<InstanceAcquisition> {
+    #[cfg(windows)]
+    {
+        fs::create_dir_all(data_dir)?;
+        let canonical_dir = fs::canonicalize(data_dir)?;
+        let identity = canonical_dir.to_string_lossy().to_lowercase();
+        let digest = Sha256::digest(identity.as_bytes());
+        let name = format!("Local\\TodayCodexGateway-{}", hex::encode(digest));
+        let wide_name: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+        // The kernel object exists while any process holds a handle and is removed automatically
+        // after crashes. The sidecar below stores only the running listener address.
+        let handle = unsafe { CreateMutexW(std::ptr::null(), 0, wide_name.as_ptr()) };
+        if handle.is_null() {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        let already_exists = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
+        let info_path = canonical_dir.join("today-gw-instance.json");
+        if already_exists {
+            unsafe { CloseHandle(handle) };
+            return Ok(InstanceAcquisition::AlreadyRunning(info_path));
+        }
+
+        let lock = InstanceLock { handle, info_path };
+        match fs::remove_file(&lock.info_path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+        Ok(InstanceAcquisition::Acquired(lock))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = data_dir;
+        Ok(InstanceAcquisition::Acquired(InstanceLock))
+    }
+}
+
+impl InstanceLock {
+    fn write_info(&self, host: IpAddr, port: u16) -> std::io::Result<()> {
+        #[cfg(windows)]
+        {
+            let bytes =
+                serde_json::to_vec(&InstanceInfo { host, port }).map_err(std::io::Error::other)?;
+            let temp_path = self
+                .info_path
+                .with_extension(format!("json.{}.tmp", std::process::id()));
+            match fs::remove_file(&temp_path) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
+            fs::write(&temp_path, bytes)?;
+            match fs::remove_file(&self.info_path) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    let _ = fs::remove_file(&temp_path);
+                    return Err(error);
+                }
+            }
+            if let Err(error) = fs::rename(&temp_path, &self.info_path) {
+                let _ = fs::remove_file(&temp_path);
+                return Err(error);
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (host, port);
+        }
+        Ok(())
+    }
+}
+
+impl Drop for InstanceLock {
+    fn drop(&mut self) {
+        #[cfg(windows)]
+        {
+            let _ = fs::remove_file(&self.info_path);
+            unsafe { CloseHandle(self.handle) };
+        }
+    }
+}
+
+#[cfg(windows)]
+fn existing_instance_ui_url(info_path: &Path, config: &GatewayConfig) -> String {
+    fs::read_to_string(info_path)
+        .ok()
+        .and_then(|contents| serde_json::from_str::<InstanceInfo>(&contents).ok())
+        .filter(|info| info.port != 0)
+        .map(|info| local_ui_url(info.host, info.port))
+        .unwrap_or_else(|| local_ui_url(config.host, config.port))
+}
+
+fn local_ui_url(host: IpAddr, port: u16) -> String {
+    let local_host = if host.is_unspecified() {
+        match host {
+            IpAddr::V4(_) => IpAddr::from([127, 0, 0, 1]),
+            IpAddr::V6(_) => IpAddr::from(std::net::Ipv6Addr::LOCALHOST),
+        }
+    } else {
+        host
+    };
+    format!("http://{}:{port}/ui", display_host(local_host))
 }
 
 fn open_browser(url: &str) {
@@ -432,5 +898,105 @@ fn pause_on_double_click_error() {
         let _ = io::stderr().flush();
         let mut line = String::new();
         let _ = io::stdin().read_line(&mut line);
+    }
+}
+
+#[cfg(test)]
+mod codex_init_tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn prepared_config_updates_provider_and_keeps_comments_and_other_settings() {
+        let original = "# Keep this comment\r\n[model_providers]\r\n\r\n[model_providers.today]\r\nname = 'Old Name' # provider label\r\nbase_url = \"http://old.example/v1\"\r\nwire_api = \"chat\"\r\nrequires_openai_auth = true\r\nenv_key = \"super-secret-token-value\"\r\n\r\n[other]\r\nmodel = \"keep-me\"\r\n";
+        let config = GatewayConfig {
+            api_key: Some("this-secret-must-never-be-printed".into()),
+            ..GatewayConfig::default()
+        };
+        let (updated, changes) = prepare_codex_config(original, &config).unwrap();
+
+        assert!(updated.contains("# Keep this comment"));
+        assert!(updated.contains("# provider label"));
+        assert!(updated.contains("[other]\nmodel = \"keep-me\""));
+        assert!(updated.contains("Today AI Local Gateway\" # provider label"));
+        assert!(updated.contains("env_key = \"TODAY_GW_API_KEY\""));
+        assert!(!updated.contains("this-secret-must-never-be-printed"));
+        assert!(!updated.contains("super-secret-token-value"));
+        assert!(changes.iter().all(|change| {
+            change
+                .new_value
+                .as_deref()
+                .is_none_or(|value| !value.contains("secret"))
+        }));
+    }
+
+    #[test]
+    fn no_auth_removes_env_key_and_identical_config_has_no_diff() {
+        let no_auth = GatewayConfig::default();
+        let original = r#"
+[model_providers.today]
+name = "Today AI Local Gateway"
+base_url = "http://127.0.0.1:8787/v1"
+wire_api = "responses"
+requires_openai_auth = false
+env_key = "TODAY_GW_API_KEY"
+"#;
+        let (updated, changes) = prepare_codex_config(original, &no_auth).unwrap();
+        assert!(changes.iter().any(|change| change.key == "env_key"));
+        assert!(!updated.contains("env_key"));
+
+        let (same, changes) = prepare_codex_config(&updated, &no_auth).unwrap();
+        assert!(changes.is_empty());
+        assert_eq!(same, updated);
+    }
+
+    #[test]
+    fn atomic_write_replaces_existing_config_without_a_partial_file() {
+        let dir = TempDir::new().unwrap();
+        let target = dir.path().join("config.toml");
+        fs::write(&target, "old = true\n").unwrap();
+        write_atomically(&target, b"new = true\n").unwrap();
+        assert_eq!(fs::read_to_string(target).unwrap(), "new = true\n");
+    }
+}
+
+#[cfg(all(test, windows))]
+mod instance_lock_tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn named_mutex_tracks_owner_and_stale_metadata_is_replaced() {
+        let dir = TempDir::new().unwrap();
+        let info_path = dir.path().join("today-gw-instance.json");
+        fs::write(&info_path, "stale metadata").unwrap();
+
+        let InstanceAcquisition::Acquired(lock) = acquire_instance_lock(dir.path()).unwrap() else {
+            panic!("the first process should own the lock");
+        };
+        assert!(!info_path.exists());
+        assert!(matches!(
+            acquire_instance_lock(dir.path()).unwrap(),
+            InstanceAcquisition::AlreadyRunning(_)
+        ));
+
+        lock.write_info(IpAddr::from([127, 0, 0, 1]), 9876).unwrap();
+        assert_eq!(
+            existing_instance_ui_url(
+                &info_path,
+                &GatewayConfig {
+                    port: 8787,
+                    ..GatewayConfig::default()
+                }
+            ),
+            "http://127.0.0.1:9876/ui"
+        );
+
+        drop(lock);
+        assert!(!info_path.exists());
+        assert!(matches!(
+            acquire_instance_lock(dir.path()).unwrap(),
+            InstanceAcquisition::Acquired(_)
+        ));
     }
 }

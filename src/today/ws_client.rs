@@ -18,6 +18,7 @@ use tokio_tungstenite::{
 use crate::{
     bridge::TokenUsage,
     config::{GatewayConfig, ResultDataMode},
+    diagnostics::recording::{self, Direction, Transport},
     security::redact::redact_text,
 };
 
@@ -50,6 +51,12 @@ pub struct EventScope {
 
 impl EventScope {
     pub fn from_value(value: &Value) -> Self {
+        // Protocol provenance:
+        // - The camelCase keys below are wire fields emitted by the local mock
+        //   server and covered by WS recovery tests. `threadId`, nested
+        //   `conversation.id`, and nested `run.id` are defensive decoder aliases.
+        // - No live-capture fixture confirms those aliases; missing scope fields
+        //   remain `None` and are handled by actor matching.
         let role = string_from(value, &["role", "authorRole"])
             .or_else(|| string_from(&value["author"], &["role", "type"]));
         let is_assistant = matches!(
@@ -275,6 +282,12 @@ pub fn parse_ws_event(frame: &Value) -> Option<WsEvent> {
 }
 
 fn parse_ws_event_with_secrets(frame: &Value, secrets: &[&str]) -> Option<WsEvent> {
+    // Protocol provenance:
+    // - Event names and camelCase fields are exercised by the in-repository WS
+    //   fixtures/tests; the envelope aliases (`payload`/`data`, `eventType`, etc.)
+    //   are defensive parser fallbacks, not live-capture-verified variants.
+    // - Unknown event names are ignored (`None`) so new upstream events do not
+    //   become fabricated message content.
     match frame["type"].as_str()? {
         "invocation.request" => {
             let data = frame
@@ -614,6 +627,12 @@ async fn send_receipt(
     receipt: Value,
     limit: Duration,
 ) -> Result<(), WsError> {
+    recording::record_frame(
+        Transport::WebSocket,
+        Direction::Outbound,
+        "websocket",
+        &receipt,
+    );
     let text = match serde_json::to_string(&receipt) {
         Ok(text) => text,
         Err(error) => {
@@ -804,6 +823,12 @@ impl TodayWsClient {
                         continue;
                     }
                     if let Ok(frame) = serde_json::from_str::<Value>(&text) {
+                        recording::record_frame(
+                            Transport::WebSocket,
+                            Direction::Inbound,
+                            "websocket",
+                            &frame,
+                        );
                         if frame["type"] == "cloud.hello_ack" {
                             if frame["success"] == false || frame["payload"]["success"] == false {
                                 return Err(frame_error(&frame, &[jwt]));
@@ -865,6 +890,12 @@ impl TodayWsClient {
                                 continue;
                             }
                             if let Ok(frame) = serde_json::from_str::<Value>(&text) {
+                                recording::record_frame(
+                                    Transport::WebSocket,
+                                    Direction::Inbound,
+                                    "websocket",
+                                    &frame,
+                                );
                                 queue_event_receipt(&frame, &receipt_tx);
                                 if !emit_ws_frame_with_secrets(
                                     &frame,
@@ -966,6 +997,12 @@ impl TodayWsClient {
                 "error": {"code": "TOOL_EXECUTION_ERROR", "message": redact_text(message)},
             }),
         };
+        recording::record_frame(
+            Transport::WebSocket,
+            Direction::Outbound,
+            "websocket",
+            &frame,
+        );
         frame.to_string()
     }
 
@@ -1024,6 +1061,12 @@ impl Drop for TodayWsClient {
 }
 
 fn text_frame(value: &Value) -> Message {
+    recording::record_frame(
+        Transport::WebSocket,
+        Direction::Outbound,
+        "websocket",
+        value,
+    );
     Message::Text(value.to_string().into())
 }
 

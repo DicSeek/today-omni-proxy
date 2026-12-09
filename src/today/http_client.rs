@@ -13,6 +13,7 @@ use crate::{
         prompt_builder::{AttachmentKind, AttachmentPayload},
     },
     config::{GatewayConfig, MsgApiVersion},
+    diagnostics::recording::{self, Direction, Transport},
     security::redact::{redact_status_text, redact_text},
 };
 
@@ -65,6 +66,10 @@ impl TodayHttpError {
             &format!("{operation} returned HTTP {}", status.as_u16()),
         );
         error.status = Some(status);
+        // Protocol provenance:
+        // - `Retry-After` accepts either delta-seconds or an RFC 2822 date, as
+        //   implemented here; absent or invalid values leave the delay unset.
+        // - This is local client policy, not a claim about a captured Today response.
         error.retry_after = response
             .headers()
             .get("retry-after")
@@ -90,12 +95,13 @@ impl TodayHttpError {
         secrets: &[&str],
     ) -> Self {
         let mut error = Self::from_response(operation, &response);
-        let Ok(body) = limited_body(response)
-            .await
-            .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
-        else {
+        let Ok(body) = limited_body(response).await else {
             return error;
         };
+        if let Ok(value) = serde_json::from_slice::<Value>(&body) {
+            recording::record_frame(Transport::Http, Direction::Inbound, operation, &value);
+        }
+        let body = String::from_utf8_lossy(&body).into_owned();
         error.enforcement = enforcement_signal(&body);
         if let Some(detail) = extract_error_detail(&body) {
             let safe = redact_status_text(&detail, secrets.iter().copied());
@@ -308,10 +314,12 @@ pub(crate) async fn response_json_with_secrets(
     if response.status() == StatusCode::NO_CONTENT {
         return Ok(Value::Null);
     }
-    response
-        .json()
+    let value = response
+        .json::<Value>()
         .await
-        .map_err(|_| TodayHttpError::invalid(operation))
+        .map_err(|_| TodayHttpError::invalid(operation))?;
+    recording::record_frame(Transport::Http, Direction::Inbound, operation, &value);
+    Ok(value)
 }
 
 #[derive(Clone)]
@@ -424,6 +432,14 @@ impl TodayHttpClient {
         })
     }
 
+    pub(crate) fn circuit_breaker_remaining(&self) -> Option<Duration> {
+        self.control.circuit_remaining()
+    }
+
+    pub(crate) fn upstream_budget_usage(&self) -> (u64, u64, u64) {
+        self.control.budget_usage()
+    }
+
     pub(crate) fn proxy_for_jwt(&self, jwt: &str) -> Option<String> {
         self.control
             .account_for_jwt(jwt)
@@ -470,9 +486,11 @@ impl TodayHttpClient {
         device_id: &str,
     ) -> Result<WsTicket, TodayHttpError> {
         let operation = "create WebSocket ticket";
+        let payload = json!({"deviceId": device_id});
+        recording::record_frame(Transport::Http, Direction::Outbound, operation, &payload);
         let response = send_with_secrets(
             self.request(Method::POST, constants::WS_TICKET, jwt, Some(device_id))?
-                .json(&json!({"deviceId": device_id})),
+                .json(&payload),
             operation,
             &self.control,
             &[jwt],
@@ -503,6 +521,12 @@ impl TodayHttpClient {
         let mut registration =
             serde_json::to_value(registration).map_err(|_| TodayHttpError::invalid(operation))?;
         registration["version"] = json!(self.app_version);
+        recording::record_frame(
+            Transport::Http,
+            Direction::Outbound,
+            operation,
+            &registration,
+        );
         let response = send_with_secrets(
             self.request(Method::POST, constants::DEVICES, jwt, None)?
                 .json(&registration),
@@ -525,6 +549,7 @@ impl TodayHttpClient {
         catalog: &Value,
     ) -> Result<(), TodayHttpError> {
         let operation = "synchronize connector tools";
+        recording::record_frame(Transport::Http, Direction::Outbound, operation, catalog);
         let mut url = Url::parse(&format!("{}{}", self.base, constants::DEVICES))
             .map_err(|_| TodayHttpError::invalid(operation))?;
         url.path_segments_mut()
@@ -631,6 +656,7 @@ impl TodayHttpClient {
         });
         self.control
             .reserve_tokens(input_estimate.saturating_add(self.output_token_reserve))?;
+        recording::record_frame(Transport::Http, Direction::Outbound, operation, &payload);
         let response = send_with_secrets(
             self.request(Method::POST, path, jwt, Some(device_id))?
                 .json(&payload),
@@ -657,6 +683,7 @@ impl TodayHttpClient {
             serde_json::from_slice::<Value>(&bytes)
                 .map_err(|_| TodayHttpError::invalid(operation))?
         };
+        recording::record_frame(Transport::Http, Direction::Inbound, operation, &value);
         let data = value.get("data").unwrap_or(&value);
         Ok(MessageReceipt {
             conversation_id: string_from(data, &["conversationId"])
@@ -743,9 +770,11 @@ impl TodayHttpClient {
         model_id: &str,
     ) -> Result<(), TodayHttpError> {
         let operation = "switch model option";
+        let payload = json!({"optionId": model_id});
+        recording::record_frame(Transport::Http, Direction::Outbound, operation, &payload);
         let response = send_with_secrets(
             self.request(Method::PUT, constants::MODEL_OPTION, jwt, None)?
-                .json(&json!({"optionId": model_id})),
+                .json(&payload),
             operation,
             &self.control,
             &[jwt],

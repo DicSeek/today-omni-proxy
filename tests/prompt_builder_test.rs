@@ -5,7 +5,10 @@ use today_codex_gateway::{
     bridge::{
         ActorTurnEvent, MessageImage, NormalizedImage, NormalizedMessage, NormalizedTool,
         NormalizedTurnRequest, ToolChoiceSpec, ToolKind,
-        prompt_builder::{ANTI_HIJACK_PREFIX, build_prompt, truncate_tool_result},
+        prompt_builder::{
+            ANTI_HIJACK_PREFIX, REBUILD_HANDOFF, RebuildPromptOptions, build_prompt,
+            build_rebuild_prompt, truncate_tool_result,
+        },
         tool_mapper::ToolMapper,
     },
     config::MsgApiVersion,
@@ -178,6 +181,150 @@ fn prefix_and_attachment_preserve_the_full_context() {
     assert!(packed.text.starts_with(ANTI_HIJACK_PREFIX));
     assert!(packed.text.contains("Respond without calling tools"));
     assert!(ANTI_HIJACK_PREFIX.chars().count() <= 300);
+}
+
+#[test]
+fn rebuild_archives_cold_text_and_keeps_complete_latest_tool_results_inline() {
+    let mapper = ToolMapper::new(&[], &ToolChoiceSpec::Auto, false).unwrap();
+    let mut result = NormalizedMessage::new("tool result", "view_image (call_latest):\nnew frame");
+    let mut image = fixture_image(None);
+    image.label =
+        Some("latest output of view_image (call_latest, path: D:\\out\\verify.jpg)".into());
+    result.images.push(image);
+    let messages = vec![
+        NormalizedMessage::new("user", "Create the video"),
+        NormalizedMessage::new("assistant", format!("old build {}", "cold ".repeat(20_000))),
+        NormalizedMessage::new(
+            "assistant tool call",
+            "view_image (call_latest): D:\\out\\verify.jpg",
+        ),
+        result,
+    ];
+    let prompt = build_rebuild_prompt(
+        "workspace instructions",
+        &messages,
+        &ToolChoiceSpec::Auto,
+        &mapper,
+        65_536,
+        RebuildPromptOptions {
+            hot_tail_min_count: 2,
+            hot_tail_bytes: 100,
+            max_images: 2,
+        },
+    );
+    let archive = String::from_utf8(prompt.attachment.unwrap().bytes.to_vec()).unwrap();
+    assert!(archive.contains("workspace instructions") && archive.contains("old build"));
+    assert!(!archive.contains("call_latest"));
+    assert!(
+        prompt
+            .text
+            .contains("view_image (call_latest): D:\\out\\verify.jpg")
+    );
+    assert!(
+        prompt
+            .text
+            .contains("view_image (call_latest):\nnew frame\n[Image 1]")
+    );
+    assert!(
+        prompt
+            .text
+            .contains("[Image 1]: latest output of view_image")
+    );
+    assert!(
+        prompt
+            .text
+            .contains("Initial goal (earlier): Create the video")
+    );
+    assert!(!prompt.text.contains("old build"));
+    assert!(!prompt.text.contains("Continue the previous task"));
+    assert_eq!(prompt.text.matches(REBUILD_HANDOFF).count(), 1);
+    assert_eq!(prompt.images.len(), 1);
+}
+
+#[test]
+fn rebuild_scopes_images_and_keeps_manifest_aligned_for_inline_and_archived_prompts() {
+    let mapper = ToolMapper::new(&[], &ToolChoiceSpec::Auto, false).unwrap();
+    let mut messages = vec![NormalizedMessage::new("user", "Review output")];
+    for index in 0..9 {
+        let mut message = NormalizedMessage::new("tool result", format!("frame {index}"));
+        let mut image = fixture_image(Some(0));
+        image.label = Some(format!("frame {index}"));
+        message.images.push(image);
+        messages.push(message);
+    }
+    for threshold in [512, usize::MAX] {
+        let prompt = build_rebuild_prompt(
+            "",
+            &messages,
+            &ToolChoiceSpec::Auto,
+            &mapper,
+            threshold,
+            RebuildPromptOptions {
+                hot_tail_min_count: 1,
+                hot_tail_bytes: 24_576,
+                max_images: 2,
+            },
+        );
+        assert_eq!(prompt.images.len(), 2);
+        assert!(prompt.text.contains("[Image 1]: frame 7"));
+        assert!(prompt.text.contains("[Image 2]: frame 8"));
+        assert!(!prompt.text.contains("[Image 3]"));
+        assert!(prompt.text.contains("\n[Image 2]\nframe 8"));
+        assert_eq!(prompt.text.matches(REBUILD_HANDOFF).count(), 1);
+    }
+}
+
+#[test]
+fn rebuild_keeps_all_new_images_even_when_the_configured_window_is_smaller() {
+    let mapper = ToolMapper::new(&[], &ToolChoiceSpec::Auto, false).unwrap();
+    let mut old = NormalizedMessage::new("user", "old frame");
+    old.images.push(fixture_image(None));
+    let mut current = NormalizedMessage::new("tool result", "new image batch");
+    current.images = vec![fixture_image(None); 4];
+    let prompt = build_rebuild_prompt(
+        "",
+        &[old, current],
+        &ToolChoiceSpec::Auto,
+        &mapper,
+        usize::MAX,
+        RebuildPromptOptions {
+            hot_tail_min_count: 1,
+            hot_tail_bytes: 24_576,
+            max_images: 2,
+        },
+    );
+    assert_eq!(prompt.images.len(), 4);
+    assert!(prompt.text.contains("old frame\n[Earlier image omitted]"));
+    assert!(prompt.text.contains("[Image 4]"));
+}
+
+#[test]
+fn oversized_optional_turn_is_shortened_and_keeps_unicode_and_image_anchor() {
+    let mapper = ToolMapper::new(&[], &ToolChoiceSpec::Auto, false).unwrap();
+    let original = format!("HEAD {} TAIL", "文".repeat(40_000));
+    let mut message = NormalizedMessage::new("user", &original);
+    message.images.push(fixture_image(Some(original.len() / 2)));
+    let prompt = build_rebuild_prompt(
+        "",
+        &[message],
+        &ToolChoiceSpec::Auto,
+        &mapper,
+        65_536,
+        RebuildPromptOptions {
+            hot_tail_min_count: 0,
+            hot_tail_bytes: 512,
+            max_images: 2,
+        },
+    );
+    assert!(prompt.text.len() < 2_000);
+    assert!(prompt.text.contains("HEAD") && prompt.text.contains("TAIL"));
+    assert!(prompt.text.contains("[Image 1]"));
+    assert_eq!(prompt.images.len(), 1);
+    let archive = String::from_utf8(prompt.attachment.unwrap().bytes.to_vec()).unwrap();
+    // Image insertion can divide the original text, but its head/tail and entire
+    // body remain in the archive instead of being discarded by truncation.
+    assert!(archive.contains("HEAD") && archive.contains("TAIL"));
+    assert_eq!(archive.matches('文').count(), 40_000);
 }
 
 #[test]

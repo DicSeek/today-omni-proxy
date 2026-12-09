@@ -161,6 +161,13 @@ async fn five_streamed_tool_rounds_preserve_sse_order_and_verbatim_custom_input(
         let events = parse_sse(&body, sections, "response.completed");
         let response = &events.last().unwrap()["response"];
         assert_eq!(response["status"], "completed");
+        if round < 5 {
+            let usage = &response["usage"];
+            let input = usage["input_tokens"].as_u64().unwrap();
+            let output = usage["output_tokens"].as_u64().unwrap();
+            assert!(input > 0 && output > 0);
+            assert_eq!(usage["total_tokens"], input + output);
+        }
         if round == 0 {
             assert_eq!(
                 response["output"][0]["summary"][0]["text"],
@@ -209,6 +216,21 @@ async fn five_streamed_tool_rounds_preserve_sse_order_and_verbatim_custom_input(
     assert_eq!(audit.acknowledgements.len(), 6);
     assert_eq!(audit.results.len(), 6);
     assert_eq!(audit.results[1]["data"], PATCH);
+    let snapshot: Value = gateway
+        .client
+        .get(gateway.url("/ui/api/observability"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let requests = snapshot["recent_requests"].as_array().unwrap();
+    assert_eq!(requests.len(), 6);
+    for (request, warned) in requests.iter().zip([true, true, true, false, false, false]) {
+        assert_eq!(request["loop_warning"], warned);
+        assert_eq!(request["rebuild_count"], 0);
+    }
     assert!(audit.tool_catalogs.values().flatten().any(|catalog| {
         catalog["tools"].as_array().unwrap().iter().any(|tool| {
             tool["capabilityId"] == "codex__apply_patch"
@@ -245,9 +267,14 @@ async fn non_streamed_responses_close_the_tool_loop() {
     let gateway = Gateway::start(Scenario::ToolLoop).await;
     let mut input = json!("Run the tools");
     for round in 0..=5 {
-        let response: Value = gateway.post(PATH, json!({
+        let response = gateway.post(PATH, json!({
             "model": "deepseek-v4.1-flash", "input": input, "tools": tools(), "stream": false
-        })).await.json().await.unwrap();
+        })).await;
+        assert_eq!(
+            response.headers()["x-today-usage-source"],
+            if round < 5 { "estimated" } else { "upstream" }
+        );
+        let response: Value = response.json().await.unwrap();
         assert_eq!(response["object"], "response");
         assert_eq!(response["status"], "completed");
         if round == 0 {
@@ -488,10 +515,9 @@ async fn mcp_tools_are_rejected_with_an_explicit_limitation() {
             .unwrap();
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
         let error: Value = response.json().await.unwrap();
-        assert_eq!(
-            error["error"]["message"],
-            "MCP tools are not supported by this gateway"
-        );
+        let message = error["error"]["message"].as_str().unwrap();
+        assert!(message.starts_with("[TGW-REQ-400]"), "{message}");
+        assert!(message.contains("MCP tools are not supported by this gateway"));
     }
     assert!(gateway.mock.audit().requests.is_empty());
     gateway.server.shutdown().await.unwrap();
@@ -1060,7 +1086,7 @@ async fn failed_stream_has_a_terminal_frame_and_redacts_upstream_diagnostics() {
     let events = parse_sse(&body, &[], "response.failed");
     let response = &events.last().unwrap()["response"];
     assert_eq!(response["status"], "failed");
-    assert_eq!(response["error"]["code"], "today_upstream_error");
+    assert_eq!(response["error"]["code"], "upstream_protocol_error");
     gateway.server.shutdown().await.unwrap();
 }
 

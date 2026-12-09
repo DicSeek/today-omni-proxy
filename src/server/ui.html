@@ -345,6 +345,56 @@
       background: var(--surface);
       border: 1px solid var(--border);
     }
+    .drift-alert {
+      border: 1px solid var(--err);
+      background: var(--err-bg);
+      color: var(--text);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      flex-wrap: wrap;
+    }
+    .drift-alert[hidden] { display: none; }
+    .budget-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+      gap: 12px;
+      margin-bottom: 18px;
+    }
+    .budget-card {
+      border: 1px solid var(--border);
+      background: var(--surface-muted);
+      border-radius: 10px;
+      padding: 12px;
+    }
+    .budget-card strong { display: block; font-size: 18px; margin: 4px 0; }
+    .request-list { display: grid; gap: 8px; }
+    .request-row {
+      display: grid;
+      grid-template-columns: minmax(140px, 1.1fr) minmax(140px, 1fr) auto minmax(160px, 1.2fr);
+      gap: 8px 14px;
+      align-items: center;
+      padding: 10px 12px;
+      border: 1px solid var(--border);
+      border-radius: 9px;
+      background: var(--surface-muted);
+      font-size: 12.5px;
+    }
+    .request-row .mono { font-family: var(--mono); overflow-wrap: anywhere; }
+    .request-row.warn {
+      border-color: var(--warn);
+      background: var(--warn-bg);
+    }
+    .request-details {
+      grid-column: 1 / -1;
+      color: var(--text-muted);
+      overflow-wrap: anywhere;
+    }
+    .config-json { max-height: 360px; overflow: auto; }
+    @media (max-width: 680px) {
+      .request-row { grid-template-columns: 1fr 1fr; }
+    }
     .code-box {
       position: relative;
       background: var(--surface-muted);
@@ -424,10 +474,18 @@
       </div>
     </section>
 
+    <section id="drift-alert" class="card drift-alert" role="alert" hidden>
+      <div>
+        <strong>检测到上游响应异常</strong>
+        <div id="drift-alert-message" class="subtitle"></div>
+      </div>
+      <button id="btn-alert-probe" type="button">运行手动自检</button>
+    </section>
+
     <div class="grid-2">
       <section class="card">
         <div class="section-head">
-          <h2 class="section-title">账号与额度</h2>
+          <h2 class="section-title">步骤 1 · 登录本人账号</h2>
         </div>
         <div id="account-list" class="account-list">
           <div class="empty-state">加载中…</div>
@@ -491,8 +549,9 @@
 
     <section class="card">
       <div class="section-head">
-        <h2 class="section-title">协议探针自检（probe-tools）</h2>
+        <h2 class="section-title">步骤 3 · 发送测试消息并验证工具回传</h2>
       </div>
+      <p class="subtitle">手动运行一次完整的工具往返测试，展示每个协议阶段的结果；网关不会定时发起探测。</p>
       <div class="probe-controls">
         <label>
           测试账号
@@ -513,7 +572,7 @@
 
     <section class="card">
       <div class="section-head">
-        <h2 class="section-title">Codex 一键接入指南</h2>
+        <h2 class="section-title">步骤 2 · 配置 Codex CLI</h2>
       </div>
       <div class="grid-2">
         <div>
@@ -531,6 +590,25 @@
           <pre id="codex-cmd" class="code-box"></pre>
         </div>
       </div>
+      <p class="subtitle">配置片段只会复制到剪贴板。网关不会通过网页修改你的用户配置文件。</p>
+    </section>
+
+    <section class="card">
+      <div class="section-head">
+        <h2 class="section-title">实时请求与本地预算</h2>
+        <button id="btn-export-diagnostics" type="button">导出脱敏诊断 JSON</button>
+      </div>
+      <div id="budget-grid" class="budget-grid"></div>
+      <div id="request-list" class="request-list">
+        <div class="empty-state">尚无 API 请求记录。</div>
+      </div>
+    </section>
+
+    <section class="card">
+      <div class="section-head">
+        <h2 class="section-title">当前生效配置（只读）</h2>
+      </div>
+      <pre id="effective-config" class="code-box config-json">读取中…</pre>
     </section>
   </main>
 
@@ -711,6 +789,8 @@
           const items = [
             ['当前模型', acc.active_model || '未记录'],
             ['设备数', String(acc.device_count ?? 0)],
+            ['活跃设备槽位', String(acc.active_device_slots ?? 0)],
+            ['冷却至', formatTime(acc.cooldown_until)],
             ['JWT 到期', formatTime(acc.jwt_expires_at)],
             ['额度重置', formatTime(acc.quota_reset_at)],
           ];
@@ -749,6 +829,103 @@
         }
       }
 
+      function renderObservability(data = {}) {
+        const alert = document.getElementById('drift-alert');
+        const drift = data.upstream_drift_alert;
+        alert.hidden = !drift;
+        if (drift) {
+          const latest = drift.latest_error_code ? ' · ' + drift.latest_error_code : '';
+          document.getElementById('drift-alert-message').textContent =
+            (drift.message || '近期请求连续出现上游协议异常') +
+            ' · 连续 ' + (drift.consecutive_failures || 0) + ' 次' + latest;
+        }
+
+        const budgetGrid = document.getElementById('budget-grid');
+        budgetGrid.replaceChildren();
+        const budget = data.budget || {};
+        for (const [key, label] of [['rpm', 'RPM / 分钟'], ['qps', 'QPS'], ['tpm', 'TPM / 分钟']]) {
+          const item = budget[key] || {};
+          const card = document.createElement('div');
+          card.className = 'budget-card';
+          const title = document.createElement('span');
+          title.className = 'subtitle';
+          title.textContent = label;
+          const value = document.createElement('strong');
+          value.textContent = (item.used ?? 0).toLocaleString('zh-CN') + ' / ' + (item.limit ?? 0).toLocaleString('zh-CN');
+          const pct = document.createElement('span');
+          pct.className = 'subtitle';
+          pct.textContent = Math.max(0, Number(item.percent) || 0).toFixed(1) + '% 已用';
+          card.append(title, value, pct);
+          budgetGrid.appendChild(card);
+        }
+        if (data.global_circuit_remaining_ms !== undefined) {
+          const card = document.createElement('div');
+          card.className = 'budget-card';
+          const title = document.createElement('span');
+          title.className = 'subtitle';
+          title.textContent = '全局熔断';
+          const value = document.createElement('strong');
+          const remaining = Number(data.global_circuit_remaining_ms) || 0;
+          value.textContent = remaining > 0 ? Math.ceil(remaining / 1000) + ' 秒' : '关闭';
+          const detail = document.createElement('span');
+          detail.className = 'subtitle';
+          detail.textContent = '收到上游限制后暂停新的请求';
+          card.append(title, value, detail);
+          budgetGrid.appendChild(card);
+        }
+
+        const list = document.getElementById('request-list');
+        list.replaceChildren();
+        const requests = data.recent_requests || [];
+        if (!requests.length) {
+          const empty = document.createElement('div');
+          empty.className = 'empty-state';
+          empty.textContent = '尚无 API 请求记录。';
+          list.appendChild(empty);
+          return;
+        }
+        const usageNames = { upstream: '上游统计', estimated: '网关估算' };
+        const rebuildNames = {
+          none: '无',
+          tool_image: '工具结果含图片',
+          policy_change: '工具或会话策略变更',
+          ws_disconnect: '连接中断',
+          compaction_reset: '上下文压缩或替换',
+        };
+        for (const request of requests) {
+          const row = document.createElement('div');
+          row.className = 'request-row';
+          const rebuildCount = Number(request.rebuild_count) || 0;
+          const loopWarning = request.loop_warning === true || rebuildCount >= 5;
+          if (loopWarning) row.classList.add('warn');
+          const endpoint = document.createElement('span');
+          endpoint.className = 'mono';
+          endpoint.textContent = (request.endpoint || '') + (request.model ? ' · ' + request.model : '');
+          const meta = document.createElement('span');
+          meta.textContent = [formatTime(request.timestamp), request.account_label || '账号未知', request.recovery || 'none'].join(' · ');
+          const status = document.createElement('span');
+          status.className = 'badge ' + (Number(request.status) < 400 ? 'ok' : 'err');
+          status.textContent = String(request.status ?? '—');
+          const timing = document.createElement('span');
+          timing.textContent = (request.total_ms ?? 0) + ' ms · 约 ' + (request.estimated_tokens ?? 0).toLocaleString('zh-CN') + ' tokens' +
+            (request.error_code ? ' · ' + request.error_code : '');
+          const details = document.createElement('span');
+          details.className = 'request-details';
+          const detailParts = [
+            '用量来源：' + (usageNames[request.usage_source] || '未统计'),
+            '重建原因：' + (rebuildNames[request.rebuild_reason] || '无'),
+          ];
+          if (rebuildCount > 0) detailParts.push('会话重建：' + rebuildCount + ' 次');
+          if (Number(request.context_attachment_bytes) > 0) {
+            detailParts.push('上下文附件：' + Number(request.context_attachment_bytes).toLocaleString('zh-CN') + ' 字节');
+          }
+          if (loopWarning) detailParts.push('注意：该会话可能反复重建或重复调用工具');
+          details.textContent = detailParts.join(' · ');
+          row.append(endpoint, meta, status, timing, details);
+          list.appendChild(row);
+        }
+      }
+
       async function loadStatus() {
         try {
           const data = await apiFetch('/ui/api/status');
@@ -759,10 +936,21 @@
           document.getElementById('stat-apikey').textContent = data.api_key_enabled ? '已启用' : '未启用';
           document.getElementById('codex-toml').textContent = data.codex_config_toml || '';
           document.getElementById('codex-cmd').textContent = data.codex_command || '';
+          document.getElementById('effective-config').textContent = JSON.stringify(data.effective_config || {}, null, 2);
           renderAccounts(data.accounts || []);
           renderModels(data.models || [], data.recommended_model);
+          renderObservability(data.observability || {});
         } catch (err) {
           showToast('读取状态失败：' + err.message);
+        }
+      }
+
+      async function loadObservability() {
+        try {
+          const data = await apiFetch('/ui/api/observability');
+          renderObservability(data);
+        } catch {
+          // A temporary refresh failure should not replace the last rendered snapshot.
         }
       }
 
@@ -776,6 +964,28 @@
       });
 
       document.getElementById('btn-refresh-status').addEventListener('click', loadStatus);
+      document.getElementById('btn-alert-probe').addEventListener('click', () => {
+        document.getElementById('btn-run-probe').click();
+      });
+      document.getElementById('btn-export-diagnostics').addEventListener('click', async (e) => {
+        const button = e.currentTarget;
+        button.disabled = true;
+        try {
+          const data = await apiFetch('/ui/api/diagnostics');
+          const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
+          const url = URL.createObjectURL(blob);
+          const link = document.createElement('a');
+          link.href = url;
+          link.download = 'today-gw-diagnostics-' + new Date().toISOString().replace(/[:.]/g, '-') + '.json';
+          link.click();
+          URL.revokeObjectURL(url);
+          showToast('已导出脱敏诊断 JSON');
+        } catch (err) {
+          showToast('导出失败：' + err.message);
+        } finally {
+          button.disabled = false;
+        }
+      });
 
       document.getElementById('btn-refresh-quota').addEventListener('click', async (e) => {
         const btn = e.currentTarget;
@@ -846,6 +1056,7 @@
           form.code.value = '';
           showToast('手机号登录成功，账号已保存');
           await loadStatus();
+          document.getElementById('btn-run-probe').click();
         } catch (err) {
           showToast(err.message);
         } finally {
@@ -869,6 +1080,7 @@
           form.cookie.value = '';
           showToast('Cookie 导入成功');
           await loadStatus();
+          document.getElementById('btn-run-probe').click();
         } catch (err) {
           showToast(err.message);
         } finally {
@@ -891,6 +1103,7 @@
           });
           showToast('桌面端凭据导入成功');
           await loadStatus();
+          document.getElementById('btn-run-probe').click();
         } catch (err) {
           showToast(err.message);
         } finally {
@@ -977,6 +1190,7 @@
             details.appendChild(pre);
             out.appendChild(details);
           }
+          await loadObservability();
         } catch (err) {
           showToast('运行探针失败：' + err.message);
         } finally {
@@ -999,6 +1213,8 @@
       document.getElementById('btn-copy-cmd').addEventListener('click', () => copyText('codex-cmd', '启动命令'));
 
       loadStatus();
+      loadObservability();
+      setInterval(loadObservability, 5000);
     })();
   </script>
 </body>

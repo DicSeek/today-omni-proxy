@@ -493,7 +493,7 @@ async fn pending_tool_output_over_ten_images_resumes_without_uploading_history()
 }
 
 #[tokio::test]
-async fn tool_rebuild_replays_only_the_latest_ten_images_with_omissions() {
+async fn tool_rebuild_replays_only_the_latest_two_images_with_omissions() {
     let gateway = Gateway::start(Scenario::ResultRejected).await;
     let mut transcript = image_transcript();
     let call = suspend_image_turn(&gateway, &transcript).await;
@@ -506,8 +506,11 @@ async fn tool_rebuild_replays_only_the_latest_ten_images_with_omissions() {
     let audit = gateway.mock.audit();
     assert_eq!(audit.requests.len(), 2);
     assert_eq!(audit.uploads.len(), 10);
-    assert_image_parts(&audit, 1, &(0..10).collect::<Vec<_>>());
-    assert_earliest_two_images_omitted(&audit, 1);
+    assert_image_parts(&audit, 1, &[8, 9]);
+    let prompt = v1_parts(&audit, 1)[0]["text"].as_str().unwrap();
+    assert_eq!(prompt.matches("[Earlier image omitted]").count(), 10);
+    assert!(prompt.contains("Turn 11 before\n[Image 1]\nTurn 11 after"));
+    assert!(prompt.contains("Turn 12 before\n[Image 2]\nTurn 12 after"));
     gateway.server.shutdown().await.unwrap();
 }
 
@@ -667,8 +670,17 @@ async fn tool_retry_is_idempotent_only_for_the_same_image_history() {
     let audit = gateway.mock.audit();
     assert_eq!(audit.requests.len(), 3);
     assert_eq!(audit.uploads.len(), 3);
+    for (upload, png) in audit.uploads.iter().zip([RED, GREEN, BLUE]) {
+        assert_eq!(upload.bytes.as_ref(), STANDARD.decode(png).unwrap());
+    }
     assert_image_parts(&audit, 0, &[0]);
-    assert_image_parts(&audit, 1, &[0, 1, 2]);
+    assert_image_parts(&audit, 1, &[1, 2]);
+    let rebuilt = v1_parts(&audit, 1)[0]["text"].as_str().unwrap();
+    assert_eq!(rebuilt.matches("[Earlier image omitted]").count(), 1);
+    for (index, upload) in audit.uploads[1..].iter().enumerate() {
+        let filename = upload.uploaded_file["filename"].as_str().unwrap();
+        assert!(rebuilt.contains(&format!("- [Image {}]: {filename}", index + 1)));
+    }
     assert_image_parts(&audit, 2, &[0]);
     gateway.server.shutdown().await.unwrap();
 }
@@ -770,11 +782,11 @@ async fn rebuild_caps_replayed_images_and_only_reuses_uploads_on_the_same_accoun
     assert_eq!(audit.uploads[3].account_id, "account-b");
     assert_image_parts(&audit, 0, &[0; 10]);
     assert_image_parts(&audit, 1, &[1]);
-    assert_image_parts(&audit, 3, &[0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
-    assert_image_parts(&audit, 5, &[2, 2, 2, 2, 2, 2, 2, 2, 2, 3]);
+    assert_image_parts(&audit, 3, &[0, 1]);
+    assert_image_parts(&audit, 5, &[2, 3]);
     for request in [3, 5] {
         let text = v1_parts(&audit, request)[0]["text"].as_str().unwrap();
-        assert_eq!(text.matches("[Earlier image omitted]").count(), 1);
+        assert_eq!(text.matches("[Earlier image omitted]").count(), 9);
     }
     assert_eq!(audit.requests[3].payload["target"]["type"], "new_task");
     assert_eq!(audit.requests[5].payload["target"]["type"], "new_task");

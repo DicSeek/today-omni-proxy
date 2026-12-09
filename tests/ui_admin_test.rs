@@ -85,6 +85,36 @@ async fn ui_root_redirects_and_serves_secure_html() {
 }
 
 #[tokio::test]
+async fn ui_observability_exposes_usage_source_and_session_diagnostics() {
+    let gw = Gateway::start(Scenario::Simple).await;
+    let response = gw
+        .post(
+            "/v1/responses",
+            json!({"model": "glm-5.3", "input": "Show request metrics"}),
+        )
+        .await;
+    assert_eq!(response.headers()["x-today-usage-source"], "upstream");
+    let _: Value = response.json().await.unwrap();
+
+    let snapshot: Value = gw
+        .client
+        .get(gw.url("/ui/api/observability"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let request = &snapshot["recent_requests"][0];
+    assert_eq!(request["usage_source"], "upstream");
+    assert_eq!(request["rebuild_reason"], "none");
+    assert_eq!(request["context_attachment_bytes"], 0);
+    assert_eq!(request["rebuild_count"], 0);
+    assert_eq!(request["loop_warning"], false);
+    gw.server.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn ui_status_redacts_secrets_and_returns_accounts() {
     let api_key = "gw-secret-key-98765";
     let gw = Gateway::configure(Scenario::Simple, "fixture-account", |cfg| {

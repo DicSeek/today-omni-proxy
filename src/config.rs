@@ -1,4 +1,4 @@
-use std::{collections::BTreeMap, env, net::IpAddr, path::PathBuf, str::FromStr};
+use std::{collections::BTreeMap, env, fs, net::IpAddr, path::PathBuf, str::FromStr};
 
 use serde::{Deserialize, Serialize};
 
@@ -38,6 +38,60 @@ macro_rules! parse_options {
 parse_options!(MsgApiVersion, "v1" => Self::V1, "v3" => Self::V3);
 parse_options!(ResultDataMode, "string" => Self::String, "object" => Self::Object);
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConfigSource {
+    #[default]
+    Default,
+    File,
+    Env,
+    EnvLegacy,
+    Cli,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct FileConfig {
+    auth_base_url: Option<String>,
+    api_base_url: Option<String>,
+    ws_base_url: Option<String>,
+    host: Option<IpAddr>,
+    port: Option<u16>,
+    app_version: Option<String>,
+    user_agent: Option<String>,
+    msg_api_version: Option<MsgApiVersion>,
+    result_data_mode: Option<ResultDataMode>,
+    coalesce_window_ms: Option<u64>,
+    coalesce_max_ms: Option<u64>,
+    heartbeat_interval_ms: Option<u64>,
+    progress_interval_ms: Option<u64>,
+    session_idle_ttl_ms: Option<u64>,
+    turn_timeout_ms: Option<u64>,
+    ws_connect_timeout_ms: Option<u64>,
+    device_acquire_wait_ms: Option<u64>,
+    attachment_threshold_bytes: Option<usize>,
+    rebuild_hot_tail_bytes: Option<usize>,
+    rebuild_max_images: Option<usize>,
+    tool_result_max_bytes: Option<usize>,
+    max_devices_per_account: Option<usize>,
+    upstream_rpm: Option<u32>,
+    upstream_tpm: Option<u64>,
+    upstream_output_token_reserve: Option<u64>,
+    upstream_qps: Option<u32>,
+    upstream_max_concurrent: Option<usize>,
+    upstream_jitter_ms: Option<u64>,
+    upstream_proxy: Option<String>,
+    account_proxies: Option<BTreeMap<String, String>>,
+    auto_pump_max: Option<u8>,
+    allow_cloud_web_search: Option<bool>,
+    enable_auto_pump: Option<bool>,
+    enable_dsml_fallback: Option<bool>,
+    log_level: Option<String>,
+    default_model: Option<String>,
+    fallback_unknown_model: Option<bool>,
+    model_aliases: Option<BTreeMap<String, String>>,
+}
+
 #[derive(Clone)]
 pub struct GatewayConfig {
     pub auth_base_url: String,
@@ -60,6 +114,8 @@ pub struct GatewayConfig {
     pub ws_connect_timeout_ms: u64,
     pub device_acquire_wait_ms: u64,
     pub attachment_threshold_bytes: usize,
+    pub rebuild_hot_tail_bytes: usize,
+    pub rebuild_max_images: usize,
     pub tool_result_max_bytes: usize,
     pub max_devices_per_account: usize,
     pub upstream_rpm: u32,
@@ -70,11 +126,16 @@ pub struct GatewayConfig {
     pub upstream_jitter_ms: u64,
     pub upstream_proxy: Option<String>,
     pub account_proxies: BTreeMap<String, String>,
+    pub default_model: Option<String>,
+    pub fallback_unknown_model: bool,
+    pub model_aliases: BTreeMap<String, String>,
     pub auto_pump_max: u8,
     pub allow_cloud_web_search: bool,
     pub enable_auto_pump: bool,
     pub enable_dsml_fallback: bool,
     pub log_level: String,
+    /// Per-setting origin for the effective configuration. Secret values are not included here.
+    pub config_sources: BTreeMap<String, ConfigSource>,
 }
 
 impl Default for GatewayConfig {
@@ -102,6 +163,8 @@ impl Default for GatewayConfig {
             ws_connect_timeout_ms: 15_000,
             device_acquire_wait_ms: 30_000,
             attachment_threshold_bytes: 65_536,
+            rebuild_hot_tail_bytes: 24_576,
+            rebuild_max_images: 2,
             tool_result_max_bytes: 122_880,
             max_devices_per_account: 3,
             upstream_rpm: 60,
@@ -112,11 +175,15 @@ impl Default for GatewayConfig {
             upstream_jitter_ms: 250,
             upstream_proxy: None,
             account_proxies: BTreeMap::new(),
+            default_model: None,
+            fallback_unknown_model: false,
+            model_aliases: BTreeMap::new(),
             auto_pump_max: 2,
             allow_cloud_web_search: false,
             enable_auto_pump: false,
             enable_dsml_fallback: false,
             log_level: "info".into(),
+            config_sources: default_sources(),
         }
     }
 }
@@ -127,20 +194,57 @@ pub struct ConfigError(String);
 
 impl GatewayConfig {
     pub fn from_env() -> Result<Self, ConfigError> {
+        Self::from_env_with_cli_data_dir(None)
+    }
+
+    /// Loads defaults, the selected data directory's config.toml, and environment overrides.
+    /// The CLI-provided directory is resolved before reading config.toml so `--data-dir` selects
+    /// both the data and configuration files.
+    pub fn from_env_with_cli_data_dir(
+        cli_data_dir: Option<&std::path::Path>,
+    ) -> Result<Self, ConfigError> {
         let mut config = Self::default();
+        let data_dir_setting = read_setting("DATA_DIR")?;
+        if let Some(dir) = cli_data_dir {
+            config.data_dir = dir.to_path_buf();
+            config
+                .config_sources
+                .insert("data_dir".into(), ConfigSource::Cli);
+        } else if let Some((value, source)) = data_dir_setting {
+            config.data_dir = value.parse().map_err(|_| invalid("DATA_DIR"))?;
+            config.config_sources.insert("data_dir".into(), source);
+        }
+
+        let config_path = config.data_dir.join("config.toml");
+        match fs::read_to_string(&config_path) {
+            Ok(contents) => {
+                let file: FileConfig = toml::from_str(&contents)
+                    .map_err(|_| ConfigError("invalid config.toml".into()))?;
+                config.apply_file(file);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return Err(ConfigError("cannot read config.toml".into())),
+        }
+
         macro_rules! setting {
             ($field:ident, $name:literal) => {
-                if let Some(value) = read_setting($name)? {
+                if let Some((value, source)) = read_setting($name)? {
                     config.$field = value.parse().map_err(|_| invalid($name))?;
+                    config
+                        .config_sources
+                        .insert(stringify!($field).into(), source);
                 }
             };
             (bool $field:ident, $name:literal) => {
-                if let Some(value) = read_setting($name)? {
+                if let Some((value, source)) = read_setting($name)? {
                     config.$field = match value.to_ascii_lowercase().as_str() {
                         "true" | "1" | "yes" => true,
                         "false" | "0" | "no" => false,
                         _ => return Err(invalid($name)),
                     };
+                    config
+                        .config_sources
+                        .insert(stringify!($field).into(), source);
                 }
             };
         }
@@ -150,10 +254,15 @@ impl GatewayConfig {
         setting!(ws_base_url, "WS_BASE_URL");
         setting!(host, "HOST");
         setting!(port, "PORT");
-        config.api_key = read_setting("API_KEY")?.filter(|value| !value.is_empty());
-        setting!(data_dir, "DATA_DIR");
+        if let Some((value, source)) = read_setting("API_KEY")? {
+            config.api_key = (!value.is_empty()).then_some(value);
+            config.config_sources.insert("api_key".into(), source);
+        }
         setting!(app_version, "APP_VERSION");
-        config.user_agent = read_setting("USER_AGENT")?.filter(|value| !value.is_empty());
+        if let Some((value, source)) = read_setting("USER_AGENT")? {
+            config.user_agent = (!value.is_empty()).then_some(value);
+            config.config_sources.insert("user_agent".into(), source);
+        }
         setting!(msg_api_version, "MSG_API_VERSION");
         setting!(result_data_mode, "RESULT_DATA_MODE");
         setting!(coalesce_window_ms, "COALESCE_WINDOW_MS");
@@ -165,6 +274,8 @@ impl GatewayConfig {
         setting!(ws_connect_timeout_ms, "WS_CONNECT_TIMEOUT_MS");
         setting!(device_acquire_wait_ms, "DEVICE_ACQUIRE_WAIT_MS");
         setting!(attachment_threshold_bytes, "ATTACHMENT_THRESHOLD_BYTES");
+        setting!(rebuild_hot_tail_bytes, "REBUILD_HOT_TAIL_BYTES");
+        setting!(rebuild_max_images, "REBUILD_MAX_IMAGES");
         setting!(tool_result_max_bytes, "TOOL_RESULT_MAX_BYTES");
         setting!(max_devices_per_account, "MAX_DEVICES_PER_ACCOUNT");
         setting!(upstream_rpm, "UPSTREAM_RPM");
@@ -176,11 +287,28 @@ impl GatewayConfig {
         setting!(upstream_qps, "UPSTREAM_QPS");
         setting!(upstream_max_concurrent, "UPSTREAM_MAX_CONCURRENT");
         setting!(upstream_jitter_ms, "UPSTREAM_JITTER_MS");
-        config.upstream_proxy =
-            read_setting("UPSTREAM_PROXY")?.filter(|value| !value.trim().is_empty());
-        if let Some(value) = read_setting("ACCOUNT_PROXIES")? {
+        if let Some((value, source)) = read_setting("UPSTREAM_PROXY")? {
+            config.upstream_proxy = (!value.trim().is_empty()).then_some(value);
+            config
+                .config_sources
+                .insert("upstream_proxy".into(), source);
+        }
+        if let Some((value, source)) = read_setting("ACCOUNT_PROXIES")? {
             config.account_proxies =
                 serde_json::from_str(&value).map_err(|_| invalid("ACCOUNT_PROXIES"))?;
+            config
+                .config_sources
+                .insert("account_proxies".into(), source);
+        }
+        if let Some((value, source)) = read_setting("DEFAULT_MODEL")? {
+            config.default_model = nonempty(value);
+            config.config_sources.insert("default_model".into(), source);
+        }
+        setting!(bool fallback_unknown_model, "FALLBACK_UNKNOWN_MODEL");
+        if let Some((value, source)) = read_setting("MODEL_ALIASES")? {
+            config.model_aliases =
+                serde_json::from_str(&value).map_err(|_| invalid("MODEL_ALIASES"))?;
+            config.config_sources.insert("model_aliases".into(), source);
         }
         setting!(auto_pump_max, "AUTO_PUMP_MAX");
         setting!(bool allow_cloud_web_search, "ALLOW_CLOUD_WEB_SEARCH");
@@ -189,6 +317,76 @@ impl GatewayConfig {
         setting!(log_level, "LOG_LEVEL");
         config.validate()?;
         Ok(config)
+    }
+
+    fn apply_file(&mut self, file: FileConfig) {
+        macro_rules! apply {
+            ($($field:ident),+ $(,)?) => {$({
+                if let Some(value) = file.$field {
+                    self.$field = value;
+                    self.config_sources.insert(stringify!($field).into(), ConfigSource::File);
+                }
+            })+};
+        }
+        apply!(
+            auth_base_url,
+            api_base_url,
+            ws_base_url,
+            host,
+            port,
+            app_version,
+            msg_api_version,
+            result_data_mode,
+            coalesce_window_ms,
+            coalesce_max_ms,
+            heartbeat_interval_ms,
+            progress_interval_ms,
+            session_idle_ttl_ms,
+            turn_timeout_ms,
+            ws_connect_timeout_ms,
+            device_acquire_wait_ms,
+            attachment_threshold_bytes,
+            rebuild_hot_tail_bytes,
+            rebuild_max_images,
+            tool_result_max_bytes,
+            max_devices_per_account,
+            upstream_rpm,
+            upstream_tpm,
+            upstream_output_token_reserve,
+            upstream_qps,
+            upstream_max_concurrent,
+            upstream_jitter_ms,
+            account_proxies,
+            auto_pump_max,
+            allow_cloud_web_search,
+            enable_auto_pump,
+            enable_dsml_fallback,
+            log_level,
+            fallback_unknown_model,
+            model_aliases,
+        );
+        if let Some(value) = file.user_agent {
+            self.user_agent = Some(value);
+            self.config_sources
+                .insert("user_agent".into(), ConfigSource::File);
+        }
+        if let Some(value) = file.upstream_proxy {
+            self.upstream_proxy = Some(value);
+            self.config_sources
+                .insert("upstream_proxy".into(), ConfigSource::File);
+        }
+        if let Some(value) = file.default_model {
+            self.default_model = Some(value);
+            self.config_sources
+                .insert("default_model".into(), ConfigSource::File);
+        }
+    }
+
+    pub fn source_for(&self, setting: &str) -> ConfigSource {
+        self.config_sources
+            .get(setting)
+            .copied()
+            .unwrap_or_default()
     }
 
     pub fn validate(&self) -> Result<(), ConfigError> {
@@ -237,6 +435,12 @@ impl GatewayConfig {
         if self.max_devices_per_account == 0 {
             return Err(invalid("MAX_DEVICES_PER_ACCOUNT"));
         }
+        if self.rebuild_hot_tail_bytes == 0 {
+            return Err(invalid("REBUILD_HOT_TAIL_BYTES"));
+        }
+        if !(1..=10).contains(&self.rebuild_max_images) {
+            return Err(invalid("REBUILD_MAX_IMAGES"));
+        }
         if self.upstream_rpm == 0
             || self.upstream_qps == 0
             || self.upstream_tpm == 0
@@ -246,6 +450,17 @@ impl GatewayConfig {
         }
         if self.upstream_max_concurrent == 0 {
             return Err(invalid("UPSTREAM_MAX_CONCURRENT"));
+        }
+        if self
+            .default_model
+            .as_deref()
+            .is_some_and(|model| model.trim().is_empty())
+            || self
+                .model_aliases
+                .iter()
+                .any(|(alias, target)| alias.trim().is_empty() || target.trim().is_empty())
+        {
+            return Err(invalid("DEFAULT_MODEL/MODEL_ALIASES"));
         }
         for proxy in self
             .upstream_proxy
@@ -272,13 +487,130 @@ fn invalid(name: &str) -> ConfigError {
     ConfigError(redact_text(&format!("TODAY_{name}")))
 }
 
-fn read_setting(name: &str) -> Result<Option<String>, ConfigError> {
-    for key in [format!("TODAY_GW_{name}"), format!("TODAY_{name}")] {
-        match env::var(key) {
-            Ok(value) => return Ok(Some(value)),
+fn nonempty(value: String) -> Option<String> {
+    let value = value.trim().to_owned();
+    (!value.is_empty()).then_some(value)
+}
+
+fn read_setting(name: &str) -> Result<Option<(String, ConfigSource)>, ConfigError> {
+    for (key, source) in [
+        (format!("TODAY_GW_{name}"), ConfigSource::Env),
+        (format!("TODAY_{name}"), ConfigSource::EnvLegacy),
+    ] {
+        match env::var(&key) {
+            Ok(value) => {
+                if source == ConfigSource::EnvLegacy {
+                    tracing::info!(
+                        setting = name,
+                        "TODAY_{name} is deprecated; use TODAY_GW_{name}"
+                    );
+                }
+                return Ok(Some((value, source)));
+            }
             Err(env::VarError::NotPresent) => {}
             Err(env::VarError::NotUnicode(_)) => return Err(invalid(name)),
         }
     }
     Ok(None)
+}
+
+fn default_sources() -> BTreeMap<String, ConfigSource> {
+    [
+        "auth_base_url",
+        "api_base_url",
+        "ws_base_url",
+        "host",
+        "port",
+        "api_key",
+        "data_dir",
+        "app_version",
+        "user_agent",
+        "msg_api_version",
+        "result_data_mode",
+        "coalesce_window_ms",
+        "coalesce_max_ms",
+        "heartbeat_interval_ms",
+        "progress_interval_ms",
+        "session_idle_ttl_ms",
+        "turn_timeout_ms",
+        "ws_connect_timeout_ms",
+        "device_acquire_wait_ms",
+        "attachment_threshold_bytes",
+        "rebuild_hot_tail_bytes",
+        "rebuild_max_images",
+        "tool_result_max_bytes",
+        "max_devices_per_account",
+        "upstream_rpm",
+        "upstream_tpm",
+        "upstream_output_token_reserve",
+        "upstream_qps",
+        "upstream_max_concurrent",
+        "upstream_jitter_ms",
+        "upstream_proxy",
+        "account_proxies",
+        "default_model",
+        "fallback_unknown_model",
+        "model_aliases",
+        "auto_pump_max",
+        "allow_cloud_web_search",
+        "enable_auto_pump",
+        "enable_dsml_fallback",
+        "log_level",
+    ]
+    .into_iter()
+    .map(|name| (name.to_owned(), ConfigSource::Default))
+    .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn config_file_overrides_defaults_and_records_its_source() {
+        let source = r#"
+port = 9000
+rebuild_hot_tail_bytes = 8192
+rebuild_max_images = 3
+default_model = "glm-5.3"
+fallback_unknown_model = true
+
+[model_aliases]
+"gpt-5-codex" = "glm-5.3"
+"claude-sonnet-4-5" = "glm-5.3"
+"#;
+        let file: FileConfig = toml::from_str(source).unwrap();
+        let mut config = GatewayConfig::default();
+        config.apply_file(file);
+
+        assert_eq!(config.port, 9000);
+        assert_eq!(config.rebuild_hot_tail_bytes, 8192);
+        assert_eq!(config.rebuild_max_images, 3);
+        assert_eq!(config.default_model.as_deref(), Some("glm-5.3"));
+        assert!(config.fallback_unknown_model);
+        assert_eq!(config.model_aliases.len(), 2);
+        assert_eq!(config.source_for("port"), ConfigSource::File);
+        assert_eq!(config.source_for("model_aliases"), ConfigSource::File);
+        assert_eq!(
+            config.source_for("rebuild_hot_tail_bytes"),
+            ConfigSource::File
+        );
+        assert_eq!(config.source_for("rebuild_max_images"), ConfigSource::File);
+        assert_eq!(config.source_for("upstream_tpm"), ConfigSource::Default);
+    }
+
+    #[test]
+    fn rebuild_settings_validate_image_window_and_inline_budget() {
+        let mut config = GatewayConfig::default();
+        assert_eq!(config.rebuild_hot_tail_bytes, 24_576);
+        assert_eq!(config.rebuild_max_images, 2);
+        assert!(config.validate().is_ok());
+        config.rebuild_hot_tail_bytes = 0;
+        assert!(config.validate().is_err());
+        config.rebuild_hot_tail_bytes = 1;
+        for max_images in [0, 11] {
+            config.rebuild_max_images = max_images;
+            assert!(config.validate().is_err());
+        }
+    }
 }

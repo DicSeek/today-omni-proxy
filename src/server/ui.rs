@@ -91,6 +91,8 @@ impl From<JsonRejection> for UiError {
 pub(super) fn router(state: GatewayState) -> Router<GatewayState> {
     let api = Router::new()
         .route("/status", get(status))
+        .route("/observability", get(observability))
+        .route("/diagnostics", get(diagnostics))
         .route("/accounts/send-otp", post(send_otp))
         .route("/accounts/verify-otp", post(verify_otp))
         .route("/accounts/cookie", post(import_cookie))
@@ -105,6 +107,7 @@ pub(super) fn router(state: GatewayState) -> Router<GatewayState> {
 
     Router::new()
         .route("/ui", get(serve_ui))
+        .route("/favicon.ico", get(|| async { StatusCode::NO_CONTENT }))
         .nest("/ui/api", api)
         .layer(middleware::from_fn_with_state(state, ui_security_guard))
 }
@@ -285,6 +288,7 @@ fn account_summary(state: &GatewayState, account: &AccountSnapshot) -> Value {
         "quota_reset_at": account.reset_at,
         "cooldown_until": account.cooldown_until,
         "device_count": devices.len(),
+        "active_device_slots": devices.iter().filter(|device| device.leased).count(),
     })
 }
 
@@ -337,9 +341,89 @@ async fn status(State(state): State<GatewayState>) -> Json<Value> {
         "accounts": all_account_summaries(&state),
         "recommended_model": recommended_model,
         "models": models,
+        "effective_config": effective_config(&state),
+        "observability": state.observability.snapshot_with_budget_usage(
+            &state.config,
+            Some(state.sessions.upstream_budget_usage()),
+        ),
+        "global_circuit_remaining_ms": state
+            .sessions
+            .circuit_breaker_remaining()
+            .map(|duration| duration.as_millis()),
         "codex_config_toml": codex_config_toml,
         "codex_command": codex_command,
     }))
+}
+
+fn effective_config(state: &GatewayState) -> Value {
+    let config = &state.config;
+    json!({
+        "host": config.host.to_string(),
+        "port": config.port,
+        "data_dir": config.data_dir,
+        "api_key_enabled": config.api_key.as_deref().is_some_and(|key| !key.is_empty()),
+        "msg_api_version": config.msg_api_version,
+        "result_data_mode": config.result_data_mode,
+        "default_model": config.default_model,
+        "fallback_unknown_model": config.fallback_unknown_model,
+        "model_aliases": config.model_aliases,
+        "upstream_rpm": config.upstream_rpm,
+        "upstream_qps": config.upstream_qps,
+        "upstream_tpm": config.upstream_tpm,
+        "upstream_max_concurrent": config.upstream_max_concurrent,
+        "max_devices_per_account": config.max_devices_per_account,
+        "config_sources": config.config_sources,
+    })
+}
+
+async fn diagnostics(State(state): State<GatewayState>) -> Json<Value> {
+    let accounts: Vec<_> = state
+        .sessions
+        .accounts()
+        .snapshots()
+        .into_iter()
+        .map(|account| {
+            let devices = state.sessions.devices().snapshots(&account.account_id);
+            json!({
+                "label": state.public_text(&account.account_id),
+                "status": account.status,
+                "quota_progress": account.usage_progress,
+                "quota_reset_at": account.reset_at,
+                "cooldown_until": account.cooldown_until,
+                "active_device_slots": devices.iter().filter(|device| device.leased).count(),
+                "device_slots": devices.len(),
+            })
+        })
+        .collect();
+    Json(json!({
+        "version": env!("CARGO_PKG_VERSION"),
+        "os": std::env::consts::OS,
+        "architecture": std::env::consts::ARCH,
+        "config": effective_config(&state),
+        "accounts": accounts,
+        "observability": state.observability.snapshot_with_budget_usage(
+            &state.config,
+            Some(state.sessions.upstream_budget_usage()),
+        ),
+        "last_probe": state.observability.last_probe_snapshot(),
+        "logs": crate::security::redact::recent_redacted_log_snapshot(),
+    }))
+}
+
+async fn observability(State(state): State<GatewayState>) -> Json<Value> {
+    let mut snapshot =
+        serde_json::to_value(state.observability.snapshot_with_budget_usage(
+            &state.config,
+            Some(state.sessions.upstream_budget_usage()),
+        ))
+        .unwrap_or_default();
+    snapshot["global_circuit_remaining_ms"] = json!(
+        state
+            .sessions
+            .circuit_breaker_remaining()
+            .map(|duration| duration.as_millis())
+    );
+    Json(snapshot)
 }
 
 #[derive(Deserialize)]
@@ -752,7 +836,9 @@ async fn probe_tools(
     )
     .await;
     report.diagnostic = report.diagnostic.map(|d| state.public_text(&d));
-    Ok(Json(json!(report)))
+    let report = json!(report);
+    state.observability.set_last_probe(report.clone());
+    Ok(Json(report))
 }
 
 fn normalize_label(label: Option<String>) -> String {

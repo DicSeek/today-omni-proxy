@@ -5,5 +5,6 @@ pub mod constants;
 pub mod device_pool;
 pub mod http_client;
 mod request_control;
+pub mod session;
 pub mod session_actor;
 pub mod ws_client;

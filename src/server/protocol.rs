@@ -27,7 +27,7 @@ pub(super) struct ApiError {
     pub status: StatusCode,
     kind: &'static str,
     code: &'static str,
-    message: &'static str,
+    message: String,
     retry_after: Option<Duration>,
 }
 
@@ -36,18 +36,25 @@ impl ApiError {
         status: StatusCode,
         kind: &'static str,
         code: &'static str,
-        message: &'static str,
+        message: impl Into<String>,
     ) -> Self {
+        let message = message.into();
         Self {
             status,
             kind,
             code,
-            message,
+            message: structured_message(status, code, message),
             retry_after: None,
         }
     }
 
     pub fn with_retry_after(mut self, retry_after: Option<Duration>) -> Self {
+        if let Some(delay) = retry_after {
+            self.message.push_str(&format!(
+                " 建议等待约 {} 秒后重试。",
+                delay.as_secs().max(1)
+            ));
+        }
         self.retry_after = retry_after;
         self
     }
@@ -57,7 +64,7 @@ impl ApiError {
             StatusCode::BAD_REQUEST,
             "invalid_request_error",
             "invalid_request",
-            message,
+            format!("[TGW-REQ-400] 请求参数无效（{message}）。请修正请求内容后重试。"),
         )
     }
 
@@ -65,13 +72,42 @@ impl ApiError {
         Self::new(
             StatusCode::BAD_GATEWAY,
             "server_error",
-            "today_upstream_error",
-            "Today could not complete the turn",
+            "upstream_protocol_error",
+            "[TGW-UP-502] 上游响应异常，网关未能完成请求。请查看 /ui 中的最近请求记录和错误阶段。",
         )
     }
 
     pub fn detail(&self) -> Value {
-        json!({"message": redact_text(self.message), "type": self.kind, "code": self.code})
+        json!({"message": redact_text(&self.message), "type": self.kind, "code": self.code})
+    }
+}
+
+fn structured_message(status: StatusCode, code: &'static str, message: String) -> String {
+    if message.starts_with("[TGW-") {
+        return message;
+    }
+    match code {
+        "invalid_json" => "[TGW-REQ-400] 请求体不是有效 JSON。请检查语法和编码后重试。".into(),
+        "not_found" => "[TGW-API-404] 请求的 API 路由不存在。请检查请求路径。".into(),
+        "forbidden_host" => {
+            "[TGW-SEC-403] 请求 Host 不在本地网关允许范围内。请通过绑定地址访问网关。".into()
+        }
+        "invalid_api_key" => {
+            "[TGW-AUTH-401] 缺少或错误的本地网关 API Key。请检查客户端中的网关凭据。".into()
+        }
+        _ => {
+            let category = match status.as_u16() {
+                400 => "REQ-400",
+                401 => "AUTH-401",
+                403 => "SEC-403",
+                404 => "API-404",
+                409 => "SESSION-409",
+                429 => "BUDGET-429",
+                500..=599 => "GW-5XX",
+                _ => "API-ERROR",
+            };
+            format!("[TGW-{category}] {message}")
+        }
     }
 }
 
@@ -106,19 +142,25 @@ impl From<JsonRejection> for ApiError {
 impl From<TodayHttpError> for ApiError {
     fn from(error: TodayHttpError) -> Self {
         if error.status == Some(StatusCode::TOO_MANY_REQUESTS) {
-            let message = if error.kind == HttpErrorKind::Unavailable
+            let is_local_budget = error.kind == HttpErrorKind::Unavailable
                 && error
                     .to_string()
-                    .starts_with("local upstream TPM budget exhausted")
-            {
-                "Local gateway TPM limit reached (adjust TODAY_UPSTREAM_TPM to increase)"
+                    .starts_with("local upstream TPM budget exhausted");
+            let (code, message) = if is_local_budget {
+                (
+                    "local_tpm_limit_exceeded",
+                    "[TGW-BUDGET-429] 本地一分钟 TPM 预算暂时用尽。请等待片刻后重试；如持续出现，请在 config.toml 中调整 upstream_tpm 后重启网关。",
+                )
             } else {
-                "Today quota or rate limit reached"
+                (
+                    "rate_limit_exceeded",
+                    "[TGW-UP-429] 上游返回限流响应，网关不会切换账号重发。请等待片刻后重试，并遵守上游服务的速率限制。",
+                )
             };
             return Self::new(
                 StatusCode::TOO_MANY_REQUESTS,
                 "rate_limit_error",
-                "rate_limit_exceeded",
+                code,
                 message,
             )
             .with_retry_after(error.retry_after);
@@ -134,10 +176,15 @@ impl From<TodayHttpError> for ApiError {
                     StatusCode::BAD_REQUEST,
                     "invalid_request_error",
                     "local_tpm_limit_exceeded",
-                    "This request exceeds the local upstream TPM limit. Use /compact to reduce context or raise TODAY_GW_UPSTREAM_TPM (or TODAY_UPSTREAM_TPM).",
+                    "[TGW-BUDGET-400] 当前请求估算用量超过本地单分钟 TPM 上限。请在 Codex 中执行 /compact 压缩上下文，或调整 TODAY_GW_UPSTREAM_TPM（兼容变量 TODAY_UPSTREAM_TPM）后重启网关。",
                 )
             }
-            HttpErrorKind::Configuration => Self::invalid("Invalid Today tool configuration"),
+            HttpErrorKind::Configuration => Self::new(
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                "invalid_gateway_configuration",
+                "[TGW-GW-400] 当前请求与本地 Today 工具配置不兼容。请检查本地工具配置后重试。",
+            ),
             HttpErrorKind::Unavailable => match error.to_string().as_str() {
                 "tool output has no suspended Today call" => {
                     Self::invalid("Tool output has no suspended Today call")
@@ -155,23 +202,76 @@ impl From<TodayHttpError> for ApiError {
                     StatusCode::BAD_REQUEST,
                     "invalid_request_error",
                     "previous_response_not_found",
-                    "Unknown previous_response_id",
+                    "[TGW-SESSION-404] 找不到 previous_response_id 对应的会话。请提供有效的会话标识，或重发完整对话历史。",
                 ),
                 "Today session is busy or waiting for tool outputs" => Self::new(
                     StatusCode::CONFLICT,
                     "invalid_request_error",
                     "session_busy",
-                    "Today session is busy or waiting for tool outputs",
+                    "[TGW-SESSION-409] 会话仍在处理请求或等待工具结果。请先提交当前轮所需的工具结果，再发送下一轮请求。",
                 ),
+                "all connector device slots are busy" => Self::new(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "server_error",
+                    "device_slots_busy",
+                    "[TGW-DEV-503] 所有 Today 设备槽位当前都在使用。请稍后重试，或在 /ui 检查活跃会话。",
+                )
+                .with_retry_after(error.retry_after),
+                message
+                    if message.contains("cooling down or quarantined")
+                        || message.contains("no usable Today account") =>
+                {
+                    Self::new(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "server_error",
+                        "account_quarantined",
+                        "[TGW-ACC-403] 当前没有可用的 Today 账号；账号可能处于冷却、隔离或失效状态。请在 /ui 检查账号状态并稍后重试。网关不会因限流或风控响应而自动切号重发。",
+                    )
+                }
                 _ => Self::new(
                     StatusCode::SERVICE_UNAVAILABLE,
                     "server_error",
                     "today_unavailable",
-                    "Today account or session is unavailable",
+                    "[TGW-GW-503] Today 账号或会话当前不可用。请在 /ui 检查状态，等待服务恢复后重试。",
                 )
                 .with_retry_after(error.retry_after),
             },
-            _ => Self::upstream(),
+            HttpErrorKind::HttpStatus
+                if matches!(error.status, Some(StatusCode::UNAUTHORIZED)) =>
+            {
+                Self::new(
+                    StatusCode::UNAUTHORIZED,
+                    "authentication_error",
+                    "account_authentication_failed",
+                    "[TGW-ACC-401] Today 账号凭据已失效或刷新失败。请打开 /ui 重新登录或导入本人桌面端凭据。",
+                )
+            }
+            HttpErrorKind::HttpStatus
+                if error.status == Some(StatusCode::FORBIDDEN)
+                    || error.status.is_some_and(|status| status.as_u16() == 451)
+                    || error.enforcement =>
+            {
+                let status = if error.enforcement {
+                    StatusCode::FORBIDDEN
+                } else {
+                    error.status.unwrap_or(StatusCode::SERVICE_UNAVAILABLE)
+                };
+                Self::new(
+                    status,
+                    "permission_error",
+                    "account_quarantined",
+                    "[TGW-ACC-403] 上游已拒绝当前账号请求，网关已停止该账号上的本次操作且不会切号重发。请在 /ui 检查账号状态并遵守上游服务条款。",
+                )
+            }
+            HttpErrorKind::InvalidResponse => Self::upstream(),
+            HttpErrorKind::Transport => Self::upstream(),
+            HttpErrorKind::Storage => Self::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "server_error",
+                "gateway_storage_error",
+                "[TGW-GW-503] 网关无法访问本地数据存储。请检查数据目录权限与磁盘空间后重启网关。",
+            ),
+            HttpErrorKind::HttpStatus => Self::upstream(),
         }
     }
 }
@@ -689,7 +789,12 @@ mod tests {
         assert_eq!(detail["type"], "invalid_request_error");
         assert_eq!(detail["code"], "local_tpm_limit_exceeded");
         let message = detail["message"].as_str().unwrap();
-        for guidance in ["TODAY_GW_UPSTREAM_TPM", "TODAY_UPSTREAM_TPM", "/compact"] {
+        for guidance in [
+            "[TGW-BUDGET-400]",
+            "TODAY_GW_UPSTREAM_TPM",
+            "TODAY_UPSTREAM_TPM",
+            "/compact",
+        ] {
             assert!(message.contains(guidance), "{message}");
         }
         let response = api_error.into_response();
@@ -699,21 +804,24 @@ mod tests {
 
     #[test]
     fn rate_limit_errors_distinguish_local_tpm_from_upstream_429() {
-        for (kind, source_message, message) in [
+        for (kind, source_message, code, marker) in [
             (
                 HttpErrorKind::Unavailable,
                 "local upstream TPM budget exhausted (conservative estimate)",
-                "Local gateway TPM limit reached (adjust TODAY_UPSTREAM_TPM to increase)",
+                "local_tpm_limit_exceeded",
+                "[TGW-BUDGET-429]",
             ),
             (
                 HttpErrorKind::HttpStatus,
                 "send message v1 returned HTTP 429",
-                "Today quota or rate limit reached",
+                "rate_limit_exceeded",
+                "[TGW-UP-429]",
             ),
             (
                 HttpErrorKind::Unavailable,
                 "OTP send cooldown is active",
-                "Today quota or rate limit reached",
+                "rate_limit_exceeded",
+                "[TGW-UP-429]",
             ),
         ] {
             let mut error = TodayHttpError::new(kind, source_message);
@@ -721,14 +829,11 @@ mod tests {
             error.retry_after = Some(Duration::from_secs(17));
 
             let api_error = ApiError::from(error);
-            assert_eq!(
-                api_error.detail(),
-                json!({
-                    "message": message,
-                    "type": "rate_limit_error",
-                    "code": "rate_limit_exceeded",
-                }),
-            );
+            let detail = api_error.detail();
+            assert_eq!(detail["type"], "rate_limit_error");
+            assert_eq!(detail["code"], code);
+            assert!(detail["message"].as_str().unwrap().contains(marker));
+            assert!(detail["message"].as_str().unwrap().contains("17 秒"));
             let response = api_error.into_response();
             assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
             assert_eq!(response.headers()[header::RETRY_AFTER], "17");
@@ -774,15 +879,58 @@ mod tests {
         else {
             panic!("oversized turn returned a subscription");
         };
-        assert_eq!(
-            error.detail(),
-            json!({
-                "message": "Images in one turn may total at most 24 MiB",
-                "type": "invalid_request_error",
-                "code": "invalid_request",
-            }),
+        let detail = error.detail();
+        assert_eq!(detail["type"], "invalid_request_error");
+        assert_eq!(detail["code"], "invalid_request");
+        assert!(
+            detail["message"]
+                .as_str()
+                .unwrap()
+                .contains("Images in one turn may total at most 24 MiB")
         );
         assert_eq!(error.into_response().status(), StatusCode::BAD_REQUEST);
         sessions.shutdown().await;
+    }
+
+    #[test]
+    fn account_and_session_failures_keep_actionable_codes_and_http_statuses() {
+        let mut unauthorized = TodayHttpError::new(HttpErrorKind::HttpStatus, "upstream 401");
+        unauthorized.status = Some(StatusCode::UNAUTHORIZED);
+        let api_error = ApiError::from(unauthorized);
+        assert_eq!(api_error.status, StatusCode::UNAUTHORIZED);
+        assert_eq!(api_error.detail()["code"], "account_authentication_failed");
+        assert!(
+            api_error.detail()["message"]
+                .as_str()
+                .unwrap()
+                .starts_with("[TGW-ACC-401]")
+        );
+
+        let mut forbidden = TodayHttpError::new(HttpErrorKind::HttpStatus, "upstream 403");
+        forbidden.status = Some(StatusCode::FORBIDDEN);
+        forbidden.enforcement = true;
+        let api_error = ApiError::from(forbidden);
+        assert_eq!(api_error.status, StatusCode::FORBIDDEN);
+        assert_eq!(api_error.detail()["code"], "account_quarantined");
+        assert!(
+            api_error.detail()["message"]
+                .as_str()
+                .unwrap()
+                .contains("不会切号重发")
+        );
+
+        let busy = TodayHttpError::new(
+            HttpErrorKind::Unavailable,
+            "Today session is busy or waiting for tool outputs",
+        );
+        let api_error = ApiError::from(busy);
+        assert_eq!(api_error.status, StatusCode::CONFLICT);
+        assert_eq!(api_error.detail()["code"], "session_busy");
+        assert!(
+            api_error.detail()["message"]
+                .as_str()
+                .unwrap()
+                .starts_with("[TGW-SESSION-409]")
+        );
     }
 }

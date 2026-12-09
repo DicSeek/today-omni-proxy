@@ -1,12 +1,14 @@
 # Today Omni Proxy (`today-codex-gateway`)
 
-`today-omni-proxy` 是一个基于 Rust 2024 的全能 **Today AI 本地反代 / Today2API 网关**，通过 Today AI 国服原生设备工具通道（Device Tool RPC），为 **Codex CLI** 和各类 OpenAI 兼容客户端原生提供多轮、并行工具调用能力。
+`today-omni-proxy` 是一个基于 Rust 2024 的 **Today AI 本地协议网关**，通过 Today AI 国服原生设备工具通道（Device Tool RPC），为 **Codex CLI** 和各类 OpenAI 兼容客户端提供多轮、并行工具调用能力。
+
+> **使用范围与合规说明：**本项目仅用于个人学习、本地协议互操作研究与个人开发者自用。请仅使用本人合法持有的 Today AI 账号，并遵守 Today AI 用户协议与服务条款。禁止将本工具用于对外中转站、公益站、商业转售或规避平台限流、风控。本项目不提供账号，也不内置绕过人机验证或伪造浏览器指纹的逻辑。
 
 - `/v1/responses` 支持 SSE、非流式 JSON、思考摘要、并行函数调用和 `apply_patch` 等自由格式工具。多行工具输入按原文传递。
 - `/v1/chat/completions` 支持流式和非流式工具调用，并通过 `reasoning_content` 返回思考内容。
 - `/v1/models` 汇总内置模型别名、完整 `model.*` ID 和账号池已记录的可用模型。`/health`、`/health/live`、`/health/ready` 分别提供综合状态、进程存活探针与就绪状态（含活跃账号与设备槽位检查）。
-- `/ui` 提供零外部依赖的极简中文 Web 管理页（支持账号登录/导入/删除、额度刷新、`probe-tools` 端到端探针自检与 Codex 配置一键复制），双击 `today-gw.exe` 可直接启动网关并自动打开管理页。
-- 多轮调用在同一个 Today 会话内复用 WebSocket。网关支持流中补帧、挂起断线重建、多账号调度、JWT 后台预刷新以及 SSE 15 秒低频注释心跳（仅用于传输保活，是否重置特定客户端空闲超时以实测为准）。
+- `/ui` 提供零外部依赖的中文管理页，支持账号管理、手动 `probe-tools` 自检、请求与预算观测、只读配置来源查看和脱敏诊断 JSON 导出；`today-gw init-codex` 可在终端预览、备份并确认更新 Codex 配置。
+- 多轮调用在同一个 Today 会话内复用 WebSocket。网关支持流中补帧、挂起断线重建、按标签管理本地个人/工作账号、JWT 后台预刷新，以及本地 RPM/QPS/TPM 速率预算与熔断以保护上游稳定性。上游返回 429/403 等限制后不会自动切换账号重发。SSE 15 秒低频注释心跳仅用于传输保活，是否重置特定客户端空闲超时以实测为准。
 
 项目以 **GNU General Public License v3.0 only**（`GPL-3.0-only`）发布，完整条款见 [LICENSE](LICENSE)。
 
@@ -49,6 +51,9 @@ Windows 下凭据通过当前用户 DPAPI 加密保存。默认目录为 `%LOCAL
 today-gw status
 today-gw status --refresh-quota --json
 
+# 交互式预览、备份并确认写入 Codex 的 Today provider 配置
+today-gw init-codex
+
 # 验证原生设备工具注册、WebSocket、回调和最终回复（默认超时 35 秒）
 today-gw probe-tools --account work --model glm-5.3 --timeout-sec 10 --json
 
@@ -77,6 +82,7 @@ today-gw serve --host 127.0.0.1 --port 8787 --data-dir '<数据目录>'
 | MCP 工具 | 不支持 | 请求包含 `type: "mcp"` 时在上游执行前返回 HTTP 400；Today 网关没有 MCP 客户端执行器 |
 | Responses 历史项（`reasoning` / `refusal` / `compaction` / `tool_search_*` / `web_search_call` / `agent_message` / `local_shell_*`） | 已兼容 | assistant `refusal` 与 `agent_message`（含 `author`/`recipient` 与图片）保留在历史中；`local_shell_call` / `local_shell_call_output` 纳入历史工具轨迹；`reasoning`、`tool_search_call`、`tool_search_output`、`web_search_call` 安全忽略以支持 `/compact` 及跨模型续聊；`compaction` 仅在仍连接且未重建的活跃会话中接受，冷启动或重建后返回 HTTP 400 并要求发送普通完整历史 |
 | `store` / `reasoning.effort` / `reasoning.summary` / `text.format` / `truncation` / `include` / `service_tier` | 接收但不映射 | Today 上游没有对应控制项；推理内容与格式由 Today 返回 |
+| `x-today-ignored` 响应头 | 按需返回 | 列出已接收但未映射的字段名；不会包含字段值 |
 | `POST /v1/chat/completions`（流式 / 非流式） | 已支持 | 归一化到同一 `TodaySessionActor` 引擎，支持工具调用与 `reasoning_content` |
 | `GET /v1/models` | 已支持 | 汇总内置别名与账号池已探测模型 |
 | `GET /health` / `/health/live` / `/health/ready` | 已支持 | `/health/live` 恒返回 200；`/health/ready` 仅在存在 Active 账号且有可用/可抢占槽位时返回 200（否则 503） |
@@ -117,7 +123,7 @@ codex -c model_provider=today -c model=deepseek-v4.1-flash
 
 内置别名还包括 `minimax-m31-flash` 和 `glm-5.3`。Chat Completions 客户端可使用同一个 `/v1` 基地址。
 
-> 若通过本地路由/中转面板接入本网关，请将上游协议保持为原生 **OpenAI Responses（`/v1/responses` 透传）**，不要将其降级转换为 `Responses → Chat`（`/v1/chat/completions`），以免丢失 `previous_response_id` 精确会话路由、原生 `apply_patch` 与历史项兼容能力。
+使用兼容客户端接入时，上游须原生透传 **OpenAI Responses（`/v1/responses`）**，以保留 `previous_response_id` 会话路由、原生 `apply_patch` 与历史项兼容能力。
 
 ## 环境变量速查
 
@@ -146,6 +152,10 @@ codex -c model_provider=today -c model=deepseek-v4.1-flash
 | `ALLOW_CLOUD_WEB_SEARCH` | `false` | 允许上游云端搜索 |
 | `ENABLE_AUTO_PUMP` / `ENABLE_DSML_FALLBACK` | `false` / `false` | 半截回复自动续推和 DSML 工具调用兜底 |
 | `LOG_LEVEL` | `info` | 网关日志级别 |
+
+详细的 TOML 配置与优先级见 [配置说明](docs/configuration.md)，错误码与排查建议见
+[错误码参考](docs/error-codes.md)。长会话实测条件和可选脱敏协议形状录制说明见
+[长会话验收清单](docs/long-session-validation.md) 与 [录制说明](docs/fixture-recording.md)。
 
 网关对 OTP 按规范化手机号执行服务端 60 秒冷却，同一网关实例还执行 5 秒全局短信发送间隔。上游 429、403、451、challenge/CAPTCHA、连续 5 次服务器或传输错误会触发全局出站熔断；429 冷却遵循 `Retry-After`，请求不会自动切换到另一个账号重发。账号收到 403/451 或封禁、人机验证提示时会隔离，429 会冷却；WebSocket 原生工具结果续传前会再次检查账号状态。
 

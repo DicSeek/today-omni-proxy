@@ -355,8 +355,12 @@ async fn l2_replays_suspended_context_and_uploads_an_attachment() {
     assert_eq!(audit.uploads.len(), 1);
     assert_eq!(audit.uploads[0].uploaded_file["filename"], "context.md");
     let uploaded = std::str::from_utf8(&audit.uploads[0].bytes).unwrap();
+    assert!(uploaded.contains("Keep original instructions"));
+    assert_eq!(audit.requests.len(), 2);
+    let inline = audit.requests[1].payload["body"]["parts"][0]["text"]
+        .as_str()
+        .unwrap();
     for excerpt in [
-        "Keep original instructions",
         "Read the workspace",
         "apply_patch",
         "HEAD",
@@ -364,11 +368,10 @@ async fn l2_replays_suspended_context_and_uploads_an_attachment() {
         "omitted",
     ] {
         assert!(
-            uploaded.contains(excerpt),
-            "missing content fragment {excerpt}"
+            inline.contains(excerpt),
+            "missing inline fragment {excerpt}"
         );
     }
-    assert_eq!(audit.requests.len(), 2);
     assert!(
         audit
             .requests
@@ -381,6 +384,125 @@ async fn l2_replays_suspended_context_and_uploads_an_attachment() {
     );
     assert_eq!(audit.ws_opened, 2);
     assert!(audit.results.is_empty());
+}
+
+#[tokio::test]
+async fn l2_retries_413_with_a_smaller_inline_body_when_context_is_already_attached() {
+    let mock = MockToday::start(Faults {
+        scenario: Scenario::SuspendedDisconnect,
+        max_message_bytes: Some(2_600),
+        ..Faults::default()
+    })
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = mock.config(dir.path());
+    config.attachment_threshold_bytes = 2_100;
+    let manager = mock.manager(&config);
+    MockToday::add_account(&manager, "shrink-rebuild", 3_600);
+    let goal = "Read the workspace carefully. ".repeat(45);
+    let mut initial = request();
+    initial.messages[0].content = goal.clone();
+    let mut turn = manager.dispatch_turn(initial).await.unwrap();
+    let calls = loop {
+        if let ActorTurnEvent::ToolCalls(calls) = event(&mut turn).await {
+            break calls;
+        }
+    };
+    drop(turn);
+    wait_until(|| mock.audit().ws_closed == 1).await;
+    assert!(mock.audit().uploads.is_empty());
+
+    let result = "Keep this current tool output inline.\n".repeat(14);
+    let mut rebuilt = manager
+        .dispatch_turn(outputs(&calls, json!(result)))
+        .await
+        .unwrap();
+    assert_eq!(rebuilt.recovery.borrow().mode, RecoveryMode::Rebuilt);
+    drain_completed(&mut rebuilt).await;
+
+    let audit = mock.audit();
+    assert_eq!(audit.envelopes_rejected_413, 1);
+    assert_eq!(audit.requests.len(), 2);
+    assert_eq!(audit.uploads.len(), 2);
+    for upload in &audit.uploads {
+        assert_eq!(upload.uploaded_file["filename"], "context.md");
+    }
+    let parts = &audit.requests[1].payload["body"]["parts"];
+    assert_eq!(parts[1]["uploadedFile"], audit.uploads[1].uploaded_file);
+    let inline = parts[0]["text"].as_str().unwrap();
+    assert_eq!(inline.matches(result.as_str()).count(), calls.len());
+    assert!(!inline.contains(goal.as_str()));
+    let archive = std::str::from_utf8(&audit.uploads[1].bytes).unwrap();
+    assert!(archive.contains(goal.as_str()));
+    assert_eq!(
+        rebuilt.session_metrics.borrow().context_attachment_bytes,
+        archive.len()
+    );
+    manager.shutdown().await;
+}
+
+#[tokio::test]
+async fn oversized_prompt_does_not_retry_an_identical_attachment() {
+    let mock = MockToday::start(Faults {
+        max_message_bytes: Some(1),
+        ..Faults::default()
+    })
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    for threshold in [0, 1] {
+        let mut config = mock.config(dir.path());
+        config.attachment_threshold_bytes = threshold;
+        let manager = mock.manager(&config);
+        MockToday::add_account(&manager, "already-attached", 3_600);
+        let error = manager.dispatch_turn(request()).await.err().unwrap();
+        assert_eq!(error.status, Some(StatusCode::PAYLOAD_TOO_LARGE));
+        manager.shutdown().await;
+    }
+    let audit = mock.audit();
+    assert_eq!(audit.envelopes_rejected_413, 2);
+    assert_eq!(audit.uploads.len(), 2);
+    assert!(audit.requests.is_empty());
+}
+
+#[tokio::test]
+async fn l2_keeps_live_base64_tool_results_and_folds_archived_results() {
+    let (mock, dir) = setup(Scenario::ToolLoop).await;
+    let manager = mock.manager(&mock.config(dir.path()));
+    MockToday::add_account(&manager, "base64-rebuild", 3_600);
+    let mut turn = manager.dispatch_turn(request()).await.unwrap();
+    let calls = loop {
+        if let ActorTurnEvent::ToolCalls(calls) = event(&mut turn).await {
+            break calls;
+        }
+    };
+    let archived = "QVJD".repeat(2_400);
+    let mut first_results = outputs(&calls, json!("ordinary tool result"));
+    first_results.tool_outputs[0].output = json!(archived);
+    let mut next = manager.dispatch_turn(first_results).await.unwrap();
+    let calls = extract_calls(event(&mut next).await);
+
+    let live = "REVG".repeat(2_400);
+    let mut live_results = outputs(&calls, json!(live));
+    live_results.instructions = "Use these updated instructions".into();
+    let mut rebuilt = manager.dispatch_turn(live_results).await.unwrap();
+    assert_eq!(rebuilt.recovery.borrow().mode, RecoveryMode::Rebuilt);
+    drain_completed(&mut rebuilt).await;
+
+    let audit = mock.audit();
+    assert_eq!(audit.requests.len(), 2);
+    assert_eq!(audit.results[0]["data"], archived);
+    let inline = audit.requests[1].payload["body"]["parts"][0]["text"]
+        .as_str()
+        .unwrap();
+    assert!(inline.contains(live.as_str()));
+    assert!(!inline.contains(archived.as_str()));
+    assert_eq!(
+        inline
+            .matches("[omitted raw base64 blob: 9600 bytes]")
+            .count(),
+        1
+    );
+    manager.shutdown().await;
 }
 
 #[tokio::test]

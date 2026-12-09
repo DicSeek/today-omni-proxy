@@ -1,13 +1,18 @@
 use std::{
+    collections::VecDeque,
     io::{self, Write},
-    sync::LazyLock,
+    sync::{LazyLock, Mutex},
 };
 
 use regex::{Captures, Regex};
 use serde_json::Value;
 
 const MASK: &str = "[REDACTED]";
+const RECENT_LOG_LIMIT: usize = 200;
 const KEYS: &str = r"authorization|proxy[-_]?authorization|set[-_]?cookie|cookie|(?:__secure-)?better-auth(?:\.|%2e)session_token|session[-_]?token|access[-_]?token|refresh[-_]?token|id[-_]?token|token|jwt|(?:ws[-_]?)?ticket|phone(?:[-_]?number)?|(?:x[-_])?api[-_]?key|encrypted[-_]?key";
+
+static RECENT_REDACTED_LOGS: LazyLock<Mutex<VecDeque<String>>> =
+    LazyLock::new(|| Mutex::new(VecDeque::with_capacity(RECENT_LOG_LIMIT)));
 
 static PHONE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"\+?(?:[0-9][ .()-]{0,4}){8,14}[0-9]").expect("valid phone pattern")
@@ -45,6 +50,25 @@ pub fn redact_text(text: &str) -> String {
         return redact_json(&value).to_string();
     }
     redact_fragment(text)
+}
+
+/// Returns a snapshot of the most recent redacted log lines held in memory.
+pub fn recent_redacted_log_snapshot() -> Vec<String> {
+    RECENT_REDACTED_LOGS
+        .lock()
+        .map(|logs| logs.iter().cloned().collect())
+        .unwrap_or_default()
+}
+
+fn retain_redacted_log_lines(redacted_text: &str) {
+    if let Ok(mut logs) = RECENT_REDACTED_LOGS.lock() {
+        for line in redacted_text.lines().filter(|line| !line.is_empty()) {
+            logs.push_back(line.to_owned());
+            if logs.len() > RECENT_LOG_LIMIT {
+                logs.pop_front();
+            }
+        }
+    }
 }
 
 pub(crate) fn redact_status_text<'a>(
@@ -142,8 +166,9 @@ impl Write for RedactingStderr {
     fn flush(&mut self) -> io::Result<()> {
         let bytes = std::mem::take(&mut self.0);
         if !bytes.is_empty() {
-            let text = redact_text(&String::from_utf8_lossy(&bytes));
-            io::stderr().lock().write_all(text.as_bytes())?;
+            let redacted = redact_text(&String::from_utf8_lossy(&bytes));
+            retain_redacted_log_lines(&redacted);
+            io::stderr().lock().write_all(redacted.as_bytes())?;
         }
         Ok(())
     }

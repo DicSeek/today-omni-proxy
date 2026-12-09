@@ -13,6 +13,7 @@ use tokio::{
 };
 
 const TPM_WINDOW: Duration = Duration::from_secs(60);
+const QPS_WINDOW: Duration = Duration::from_secs(1);
 
 pub(crate) fn estimate_utf8_bytes_tokens(bytes: &[u8]) -> u64 {
     let ascii = bytes.iter().filter(|byte| byte.is_ascii()).count() as u64;
@@ -39,6 +40,7 @@ pub(crate) struct RequestControl {
 
 struct State {
     next_request: Instant,
+    requests: VecDeque<Instant>,
     failures: u8,
     open_until: Option<Instant>,
 }
@@ -59,6 +61,7 @@ impl RequestControl {
             permits: Arc::new(Semaphore::new(config.upstream_max_concurrent)),
             state: Mutex::new(State {
                 next_request: Instant::now(),
+                requests: VecDeque::new(),
                 failures: 0,
                 open_until: None,
             }),
@@ -175,6 +178,15 @@ impl RequestControl {
             state.failures = 0;
         }
         state.next_request = Instant::now() + self.interval;
+        let admitted_at = Instant::now();
+        state.requests.push_back(admitted_at);
+        while state
+            .requests
+            .front()
+            .is_some_and(|at| admitted_at.saturating_duration_since(*at) >= TPM_WINDOW)
+        {
+            state.requests.pop_front();
+        }
         Ok(permit)
     }
 
@@ -186,6 +198,51 @@ impl RequestControl {
             return Err(error);
         }
         Ok(())
+    }
+
+    pub(crate) fn circuit_remaining(&self) -> Option<Duration> {
+        let now = Instant::now();
+        self.state
+            .lock()
+            .unwrap()
+            .open_until
+            .filter(|until| *until > now)
+            .map(|until| until.saturating_duration_since(now))
+    }
+
+    /// Returns admitted upstream HTTP/WebSocket requests and reserved TPM use in their windows.
+    pub(crate) fn budget_usage(&self) -> (u64, u64, u64) {
+        let now = Instant::now();
+        let (rpm, qps) = {
+            let mut state = self.state.lock().unwrap();
+            while state
+                .requests
+                .front()
+                .is_some_and(|at| now.saturating_duration_since(*at) >= TPM_WINDOW)
+            {
+                state.requests.pop_front();
+            }
+            let rpm = state.requests.len() as u64;
+            let qps = state
+                .requests
+                .iter()
+                .filter(|at| now.saturating_duration_since(**at) < QPS_WINDOW)
+                .count() as u64;
+            (rpm, qps)
+        };
+        let tpm = {
+            let mut tokens = self.tokens.lock().unwrap();
+            while tokens
+                .front()
+                .is_some_and(|(at, _)| now.saturating_duration_since(*at) >= TPM_WINDOW)
+            {
+                tokens.pop_front();
+            }
+            tokens
+                .iter()
+                .fold(0u64, |used, (_, count)| used.saturating_add(*count))
+        };
+        (rpm, qps, tpm)
     }
 
     pub(crate) async fn observe(
@@ -313,6 +370,23 @@ mod tests {
         config.upstream_tpm = tpm;
         config.upstream_jitter_ms = 0;
         RequestControl::shared(&config)
+    }
+
+    #[test]
+    fn budget_snapshot_reports_admitted_requests_and_reserved_tokens() {
+        let control = control(100);
+        let now = Instant::now();
+        control.state.lock().unwrap().requests.extend([
+            now - Duration::from_secs(2),
+            now - Duration::from_millis(500),
+        ]);
+        control
+            .tokens
+            .lock()
+            .unwrap()
+            .extend([(now - Duration::from_secs(2), 10), (now, 20)]);
+
+        assert_eq!(control.budget_usage(), (2, 1, 30));
     }
 
     #[tokio::test]

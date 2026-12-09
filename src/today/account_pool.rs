@@ -156,6 +156,14 @@ struct PoolInner {
     store: SecretStore,
     auth: TodayAuth,
     http: TodayHttpClient,
+    model_settings: ModelSettings,
+}
+
+#[derive(Clone, Default)]
+struct ModelSettings {
+    default_model: Option<String>,
+    fallback_unknown_model: bool,
+    aliases: BTreeMap<String, String>,
 }
 
 #[derive(Clone)]
@@ -164,10 +172,15 @@ pub struct AccountPool(Arc<PoolInner>);
 impl AccountPool {
     pub fn open(config: &GatewayConfig, mode: StorageMode) -> Result<Self, TodayHttpError> {
         let store = SecretStore::new(config.data_dir.join("accounts.json"), mode);
-        Self::new(
+        Self::new_with_model_settings(
             store,
             TodayAuth::new(config)?,
             TodayHttpClient::new(config)?,
+            ModelSettings {
+                default_model: config.default_model.clone(),
+                fallback_unknown_model: config.fallback_unknown_model,
+                aliases: config.model_aliases.clone(),
+            },
         )
     }
 
@@ -175,6 +188,15 @@ impl AccountPool {
         store: SecretStore,
         auth: TodayAuth,
         http: TodayHttpClient,
+    ) -> Result<Self, TodayHttpError> {
+        Self::new_with_model_settings(store, auth, http, ModelSettings::default())
+    }
+
+    fn new_with_model_settings(
+        store: SecretStore,
+        auth: TodayAuth,
+        http: TodayHttpClient,
+        model_settings: ModelSettings,
     ) -> Result<Self, TodayHttpError> {
         let records = store.load().map_err(storage_error)?.unwrap_or_default();
         let disk_fingerprint = store.fingerprint().map_err(storage_error)?;
@@ -190,6 +212,7 @@ impl AccountPool {
             store,
             auth,
             http,
+            model_settings,
         })))
     }
 
@@ -430,10 +453,26 @@ impl AccountPool {
 
     pub fn resolve_model_id(&self, requested: &str) -> String {
         let trimmed = requested.trim();
-        if trimmed.is_empty() {
-            return normalize_model_id(trimmed);
+        let configured_target = self
+            .0
+            .model_settings
+            .aliases
+            .iter()
+            .find(|(alias, _)| alias.eq_ignore_ascii_case(trimmed))
+            .map(|(_, target)| target.trim());
+        let effective = if trimmed.is_empty() {
+            self.0
+                .model_settings
+                .default_model
+                .as_deref()
+                .unwrap_or(trimmed)
+        } else {
+            configured_target.unwrap_or(trimmed)
+        };
+        if effective.is_empty() {
+            return normalize_model_id(effective);
         }
-        let requested_alias = model_alias(trimmed);
+        let requested_alias = model_alias(effective);
         let records = self.0.records.lock().unwrap();
         for record in records.values().filter(|r| !r.deleted) {
             if let Some(found) = record
@@ -441,7 +480,7 @@ impl AccountPool {
                 .available_models
                 .iter()
                 .chain(record.state.active_model_id.iter())
-                .find(|candidate| candidate.eq_ignore_ascii_case(trimmed))
+                .find(|candidate| candidate.eq_ignore_ascii_case(effective))
             {
                 return found.clone();
             }
@@ -457,7 +496,13 @@ impl AccountPool {
                 return found.clone();
             }
         }
-        normalize_model_id(trimmed)
+        if self.0.model_settings.fallback_unknown_model
+            && !trimmed.is_empty()
+            && let Some(default_model) = self.0.model_settings.default_model.as_deref()
+        {
+            return normalize_model_id(default_model);
+        }
+        normalize_model_id(effective)
     }
 
     pub async fn ensure_models_fresh(&self, ttl: Duration) {
@@ -1315,6 +1360,9 @@ mod tests {
         let config = GatewayConfig {
             api_base_url: format!("http://{addr}"),
             data_dir: dir.path().to_path_buf(),
+            default_model: Some("glm-5.4".into()),
+            fallback_unknown_model: true,
+            model_aliases: BTreeMap::from([("gpt-5-codex".into(), "glm-5.4".into())]),
             ..Default::default()
         };
         let pool = AccountPool::open(&config, StorageMode::Plain).unwrap();
@@ -1341,8 +1389,11 @@ mod tests {
         assert_eq!(pool.resolve_model_id("MODE.POWER"), "mode.power");
         assert_eq!(pool.resolve_model_id("minimax-m4"), "model.minimax-m4");
         assert_eq!(pool.resolve_model_id("GLM-5.4"), "model.glm-5.4");
-        assert_eq!(pool.resolve_model_id("mode.uncached"), "mode.uncached");
-        assert_eq!(pool.resolve_model_id("custom-new"), "model.custom-new");
+        assert_eq!(pool.resolve_model_id("mode.uncached"), "model.glm-5.4");
+        assert_eq!(pool.resolve_model_id("gpt-5-codex"), "model.glm-5.4");
+        assert_eq!(pool.resolve_model_id("GPT-5-CODEX"), "model.glm-5.4");
+        assert_eq!(pool.resolve_model_id("custom-new"), "model.glm-5.4");
+        assert_eq!(pool.resolve_model_id(""), "model.glm-5.4");
 
         server.abort();
     }

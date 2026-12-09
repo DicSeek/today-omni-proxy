@@ -63,15 +63,20 @@ async fn codex_request_options_and_namespaced_tools_preserve_the_wire_contract()
             "reasoning": {"effort": "medium", "summary": "auto"},
             "text": {"format": {"type": "text"}},
             "truncation": "auto",
+            "max_output_tokens": 8192,
             "include": ["reasoning.encrypted_content"],
             "prompt_cache_key": "wire-conformance-session",
             "service_tier": "default",
-            "parallel_tool_calls": true
+            "parallel_tool_calls": false
         }))
         .send()
         .await
         .unwrap();
     assert_eq!(response.status(), reqwest::StatusCode::OK);
+    assert_eq!(
+        response.headers()["x-today-ignored"],
+        "reasoning.effort,reasoning.summary,truncation,service_tier,parallel_tool_calls=false,max_output_tokens,store,include,text.format"
+    );
     assert_eq!(
         response.headers()[header::CONTENT_TYPE],
         "text/event-stream; charset=utf-8"
@@ -229,14 +234,13 @@ async fn codex_history_rejects_unsupported_top_level_and_nested_content() {
                 "{item}"
             );
             let body: Value = response.json().await.unwrap();
-            assert_eq!(
-                body["error"],
-                json!({
-                    "message": "Only text and image message content is supported",
-                    "type": "invalid_request_error",
-                    "code": "invalid_request",
-                }),
-                "{item}"
+            assert_eq!(body["error"]["type"], "invalid_request_error", "{item}");
+            assert_eq!(body["error"]["code"], "invalid_request", "{item}");
+            let message = body["error"]["message"].as_str().unwrap();
+            assert!(message.starts_with("[TGW-REQ-400]"), "{message}");
+            assert!(
+                message.contains("Only text and image message content is supported"),
+                "{message}"
             );
         }
     }

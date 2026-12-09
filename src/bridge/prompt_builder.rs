@@ -3,7 +3,7 @@ use std::fmt::Write as _;
 use axum::body::Bytes;
 
 use super::{
-    media::images_to_skip,
+    media::{MAX_IMAGES, images_to_skip},
     tool_mapper::ToolMapper,
     types::{NormalizedImage, NormalizedMessage, ToolChoiceSpec},
 };
@@ -55,6 +55,15 @@ pub struct PromptPayload {
     pub attachment: Option<AttachmentPayload>,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct RebuildPromptOptions {
+    pub hot_tail_min_count: usize,
+    pub hot_tail_bytes: usize,
+    pub max_images: usize,
+}
+
+pub const REBUILD_HANDOFF: &str = "Handoff: Earlier history is archived in context.md (if attached), and the latest tool calls/results are shown inline above. Resume strictly from the latest tool result. Do not repeat completed commands, builds, renders, or image checks. If the user's request is already satisfied, summarize the outcome and finish directly.";
+
 impl PromptPayload {
     /// Keep routing instructions inline even when the context is an attachment.
     pub fn bind_device(&mut self, device_id: &str, mapper: &ToolMapper) {
@@ -90,6 +99,28 @@ pub fn build_prompt(
     mapper: &ToolMapper,
     attachment_threshold_bytes: usize,
 ) -> PromptPayload {
+    let prefix = routing_prefix(choice, mapper);
+    let mut body = prefix.clone();
+    if !instructions.is_empty() {
+        body.push_str("\n\nInstructions:\n");
+        body.push_str(instructions);
+    }
+    let images = render_messages(&mut body, messages, true);
+    if instructions.is_empty() && *choice == ToolChoiceSpec::Auto && images_only(messages, &images)
+    {
+        body.clear();
+    }
+    let initial_user = messages
+        .iter()
+        .find(|message| message.role == "user")
+        .map(|message| message.content.as_str())
+        .unwrap_or_default();
+    let mut prompt = split_prompt(body, &prefix, initial_user, attachment_threshold_bytes);
+    prompt.images = images;
+    prompt
+}
+
+fn routing_prefix(choice: &ToolChoiceSpec, mapper: &ToolMapper) -> String {
     let mut prefix = ANTI_HIJACK_PREFIX.to_owned();
     if mapper.allow_cloud_web_search {
         prefix.push_str(" Cloud web search is permitted for web research.");
@@ -118,25 +149,233 @@ pub fn build_prompt(
         } => {}
         ToolChoiceSpec::Auto => {}
     }
+    prefix
+}
+
+/// Recovery keeps the latest tool interaction inline, with explicit image origins.
+/// Older text is archived only when the complete prompt exceeds the attachment threshold.
+pub fn build_rebuild_prompt(
+    instructions: &str,
+    messages: &[NormalizedMessage],
+    choice: &ToolChoiceSpec,
+    mapper: &ToolMapper,
+    attachment_threshold_bytes: usize,
+    options: RebuildPromptOptions,
+) -> PromptPayload {
+    let prefix = routing_prefix(choice, mapper);
+    let mandatory_start = messages.len().saturating_sub(options.hot_tail_min_count);
+    let mut scoped = messages.to_vec();
+    scope_rebuild_images(&mut scoped, mandatory_start, options.max_images);
     let mut body = prefix.clone();
     if !instructions.is_empty() {
         body.push_str("\n\nInstructions:\n");
         body.push_str(instructions);
     }
-    let images = render_messages(&mut body, messages, true);
-    if instructions.is_empty() && *choice == ToolChoiceSpec::Auto && images_only(messages, &images)
-    {
-        body.clear();
+    let manifest = image_manifest(&scoped);
+    if !manifest.is_empty() {
+        body.push_str("\n\n");
+        body.push_str(&manifest);
     }
-    let last_user = messages
+    let images = render_messages(&mut body, &scoped, true);
+    body.push_str("\n\n");
+    body.push_str(REBUILD_HANDOFF);
+    if body.len() <= attachment_threshold_bytes {
+        return PromptPayload {
+            text: body,
+            images,
+            attachment: None,
+        };
+    }
+
+    let mut hot_start = mandatory_start;
+    let mut hot_bytes = scoped[mandatory_start..]
         .iter()
-        .rev()
+        .map(message_text_bytes)
+        .sum::<usize>();
+    for index in (0..mandatory_start).rev() {
+        let candidate_bytes = message_text_bytes(&scoped[index]);
+        if hot_bytes.saturating_add(candidate_bytes) <= options.hot_tail_bytes {
+            hot_start = index;
+            hot_bytes = hot_bytes.saturating_add(candidate_bytes);
+        } else {
+            // Keep at least the latest turn inline even when a single result is large.
+            if hot_start == scoped.len() {
+                hot_start = index;
+            }
+            break;
+        }
+    }
+    // Do not expand the hot window across unrelated older turns merely to keep
+    // an optional historical image. All images actually uploaded must have an
+    // inline anchor, so omit any that ended up in the cold prefix.
+    for image in scoped[..hot_start]
+        .iter_mut()
+        .flat_map(|message| &mut message.images)
+    {
+        image.omit();
+    }
+    let manifest = image_manifest(&scoped);
+
+    let mut archive = String::new();
+    if !instructions.is_empty() {
+        archive.push_str("Instructions:\n");
+        archive.push_str(instructions);
+        archive.push_str("\n\n");
+    }
+    archive.push_str("Earlier conversation:");
+    let mut cold = scoped[..hot_start].to_vec();
+    for image in cold.iter_mut().flat_map(|message| &mut message.images) {
+        image.omit();
+    }
+    render_messages(&mut archive, &cold, true);
+
+    let mandatory_bytes = scoped[mandatory_start..]
+        .iter()
+        .map(message_text_bytes)
+        .sum::<usize>();
+    let optional_count = mandatory_start.saturating_sub(hot_start);
+    let hot_budget = if attachment_threshold_bytes == 0 {
+        // 413 retry: archive optional text aggressively; mandatory tool messages
+        // remain complete even if the upstream rejects an exceptionally large one.
+        options.hot_tail_bytes.min(128)
+    } else {
+        options.hot_tail_bytes
+    };
+    let optional_budget = hot_budget
+        .saturating_sub(mandatory_bytes)
+        .checked_div(optional_count)
+        .unwrap_or(0);
+    for message in &mut scoped[hot_start..mandatory_start] {
+        if message.content.len() > optional_budget {
+            archive.push_str("\n\nFull text of a shortened inline turn:");
+            let mut archived = message.clone();
+            for image in &mut archived.images {
+                image.omit();
+            }
+            render_messages(&mut archive, std::slice::from_ref(&archived), true);
+            let offsets: Vec<_> = message
+                .images
+                .iter()
+                .map(|image| image.text_offset.unwrap_or(message.content.len()))
+                .collect();
+            let (text, offsets) =
+                truncate_tool_result_with_offsets(&message.content, optional_budget, &offsets);
+            message.content = text;
+            for (image, offset) in message.images.iter_mut().zip(offsets) {
+                image.text_offset = Some(offset);
+            }
+        }
+    }
+
+    let initial_goal = messages
+        .iter()
         .find(|message| message.role == "user")
-        .map(|message| message.content.as_str())
+        .map(|message| {
+            one_line_excerpt(
+                &message.content,
+                if attachment_threshold_bytes == 0 {
+                    64
+                } else {
+                    200
+                },
+            )
+        })
         .unwrap_or_default();
-    let mut prompt = split_prompt(body, &prefix, last_user, attachment_threshold_bytes);
-    prompt.images = images;
-    prompt
+    let mut text = format!(
+        "{prefix}\n\n[Task state]\nInitial goal (earlier): {initial_goal}\nArchived earlier messages in context.md: {hot_start}"
+    );
+    if !manifest.is_empty() {
+        text.push_str("\n\n");
+        text.push_str(&manifest);
+    }
+    text.push_str("\n\n[Latest turns (inline)]");
+    let images = render_messages(&mut text, &scoped[hot_start..], true);
+    text.push_str("\n\n");
+    text.push_str(REBUILD_HANDOFF);
+    PromptPayload {
+        text,
+        images,
+        attachment: Some(AttachmentPayload::context_markdown(archive)),
+    }
+}
+
+fn scope_rebuild_images(
+    messages: &mut [NormalizedMessage],
+    mandatory_start: usize,
+    max_images: usize,
+) {
+    let current_images = messages[mandatory_start..]
+        .iter()
+        .flat_map(|message| &message.images)
+        .filter(|image| image.as_loaded().is_some())
+        .count();
+    let mut remaining = current_images
+        .max(max_images.clamp(1, MAX_IMAGES))
+        .min(MAX_IMAGES);
+    // Apply the upload byte budget as well as the count before constructing the manifest.
+    let mut skip_for_bytes = images_to_skip(messages);
+    for image in messages.iter_mut().flat_map(|message| &mut message.images) {
+        if image.as_loaded().is_some() && skip_for_bytes > 0 {
+            skip_for_bytes -= 1;
+            image.omit();
+        }
+    }
+    for image in messages
+        .iter_mut()
+        .rev()
+        .flat_map(|message| message.images.iter_mut().rev())
+    {
+        if image.as_loaded().is_some() {
+            if remaining == 0 {
+                image.omit();
+            } else {
+                remaining -= 1;
+            }
+        }
+    }
+}
+
+fn image_manifest(messages: &[NormalizedMessage]) -> String {
+    let mut entries = String::new();
+    let mut number = 0;
+    for message in messages {
+        for image in &message.images {
+            if let Some(loaded) = image.as_loaded() {
+                number += 1;
+                let label = image.label.as_deref().unwrap_or(&loaded.filename);
+                let label = one_line_excerpt(label, 512);
+                let _ = write!(entries, "\n- [Image {number}]: {label}");
+            }
+        }
+    }
+    if entries.is_empty() {
+        entries
+    } else {
+        format!("[Attached image manifest]\nAttached images in this message:{entries}")
+    }
+}
+
+fn message_text_bytes(message: &NormalizedMessage) -> usize {
+    message.content.len() + message.role.len() + message.images.len() * 32 + 4
+}
+
+fn one_line_excerpt(text: &str, max_chars: usize) -> String {
+    let mut excerpt = String::new();
+    let mut previous_space = true;
+    let mut count = 0;
+    for character in text.chars() {
+        let is_space = character.is_whitespace();
+        if is_space && previous_space {
+            continue;
+        }
+        if count == max_chars {
+            break;
+        }
+        excerpt.push(if is_space { ' ' } else { character });
+        count += 1;
+        previous_space = is_space;
+    }
+    excerpt.trim_end().to_owned()
 }
 
 pub(crate) fn build_followup_prompt(
@@ -221,9 +460,11 @@ pub fn split_prompt(
     }
     let excerpt = &task[..floor_boundary(task, 300)];
     let short = if excerpt.is_empty() {
-        format!("{prefix}\nRead context.md and continue the task described there.")
+        format!("{prefix}\nRead context.md for the task context and latest results.")
     } else {
-        format!("{prefix}\nRead context.md for the full context. Latest task excerpt:\n{excerpt}")
+        format!(
+            "{prefix}\nRead context.md for the full context. Initial goal (earlier):\n{excerpt}"
+        )
     };
     PromptPayload {
         text: short,

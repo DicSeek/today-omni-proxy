@@ -43,7 +43,7 @@ fn assert_order(prompt: &str, before: &str, image: &str, after: &str) {
         .find(before)
         .unwrap_or_else(|| panic!("missing {before:?}: {prompt}"));
     let image = prompt
-        .find(image)
+        .rfind(image)
         .unwrap_or_else(|| panic!("missing {image:?}: {prompt}"));
     let after = prompt
         .find(after)

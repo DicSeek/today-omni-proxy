@@ -63,6 +63,9 @@ impl NormalizedMessage {
 
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct MessageImage {
+    /// Human-readable origin used only in prompts, never in replay identity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
     /// Byte offset in the message text. Images without an offset follow the text.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text_offset: Option<usize>,
@@ -93,6 +96,7 @@ pub(crate) enum ImageData {
 impl MessageImage {
     pub fn loaded(image: NormalizedImage, text_offset: Option<usize>) -> Self {
         Self {
+            label: None,
             text_offset,
             data: ImageData::Loaded {
                 image,
@@ -103,6 +107,7 @@ impl MessageImage {
 
     pub(crate) fn reference(source: &str, text_offset: usize) -> Self {
         Self {
+            label: None,
             text_offset: Some(text_offset),
             data: ImageData::Reference {
                 source: source.to_owned(),
@@ -215,6 +220,8 @@ mod tests {
         let mut first = image("first-digest");
         first.filename = "renamed.png".into();
         changed.images[0] = MessageImage::loaded(first, None);
+        assert_eq!(signature, history_fingerprint([&changed]));
+        changed.images[0].label = Some("latest output of view_image (call_new)".into());
         assert_eq!(signature, history_fingerprint([&changed]));
     }
 
@@ -365,4 +372,90 @@ pub struct TokenUsage {
     pub total_tokens: u64,
     pub reasoning_tokens: u64,
     pub cached_input_tokens: u64,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UsageSource {
+    Upstream,
+    Estimated,
+}
+
+impl UsageSource {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Upstream => "upstream",
+            Self::Estimated => "estimated",
+        }
+    }
+}
+
+/// Prefer authoritative upstream usage; estimate only when all token totals are absent.
+pub fn resolve_usage(
+    mut upstream: TokenUsage,
+    fallback_input: u64,
+    fallback_output: u64,
+    fallback_reasoning: u64,
+) -> (TokenUsage, UsageSource) {
+    if upstream.input_tokens > 0 || upstream.output_tokens > 0 || upstream.total_tokens > 0 {
+        if upstream.total_tokens == 0 {
+            upstream.total_tokens = upstream.input_tokens.saturating_add(upstream.output_tokens);
+        }
+        (upstream, UsageSource::Upstream)
+    } else {
+        (
+            TokenUsage {
+                input_tokens: fallback_input,
+                output_tokens: fallback_output,
+                total_tokens: fallback_input.saturating_add(fallback_output),
+                reasoning_tokens: fallback_reasoning,
+                cached_input_tokens: 0,
+            },
+            UsageSource::Estimated,
+        )
+    }
+}
+
+#[cfg(test)]
+mod usage_tests {
+    use super::*;
+
+    #[test]
+    fn estimates_missing_usage_and_preserves_upstream_fields() {
+        let (estimated, source) = resolve_usage(TokenUsage::default(), 100, 20, 4);
+        assert_eq!(source, UsageSource::Estimated);
+        assert_eq!(estimated.input_tokens, 100);
+        assert_eq!(estimated.output_tokens, 20);
+        assert_eq!(estimated.total_tokens, 120);
+        assert_eq!(estimated.reasoning_tokens, 4);
+        assert_eq!(estimated.cached_input_tokens, 0);
+
+        let real = TokenUsage {
+            input_tokens: 8,
+            output_tokens: 3,
+            reasoning_tokens: 1,
+            cached_input_tokens: 2,
+            ..TokenUsage::default()
+        };
+        let (resolved, source) = resolve_usage(real, 100, 20, 4);
+        assert_eq!(source, UsageSource::Upstream);
+        assert_eq!(
+            resolved,
+            TokenUsage {
+                total_tokens: 11,
+                ..real
+            }
+        );
+        let total_only = TokenUsage {
+            total_tokens: 12,
+            ..TokenUsage::default()
+        };
+        assert_eq!(resolve_usage(total_only, 100, 20, 4).0, total_only);
+    }
+
+    #[test]
+    fn usage_totals_saturate_without_overflow() {
+        let (usage, _) = resolve_usage(TokenUsage::default(), u64::MAX, 1, 0);
+        assert_eq!(usage.total_tokens, u64::MAX);
+    }
 }

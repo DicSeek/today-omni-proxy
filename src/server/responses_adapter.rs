@@ -15,12 +15,14 @@ use sha2::{Digest, Sha256};
 use crate::{
     bridge::{
         ActorTurnEvent, NormalizedTurnRequest, TokenUsage, ToolCallItem, ToolKind, ToolOutputItem,
+        UsageSource, resolve_usage,
     },
     today::session_actor::TurnSubscription,
 };
 
 use super::{
     GatewayState,
+    observability::{estimate_json_tokens, estimate_text_tokens, with_ignored_fields_header},
     protocol::{
         ApiError, InputItem, MessageContent, UNSUPPORTED_CONTENT, dispatch, field,
         history_arguments, message_content, message_parts, normalize_tools, session_key, sse,
@@ -39,6 +41,14 @@ pub(super) struct Request {
     stream: bool,
     previous_response_id: Option<String>,
     prompt_cache_key: Option<String>,
+    reasoning: Option<Value>,
+    truncation: Option<Value>,
+    service_tier: Option<Value>,
+    parallel_tool_calls: Option<bool>,
+    max_output_tokens: Option<Value>,
+    store: Option<Value>,
+    include: Option<Value>,
+    text: Option<Value>,
 }
 
 pub(super) async fn handle(
@@ -47,6 +57,24 @@ pub(super) async fn handle(
     body: Result<Json<Request>, JsonRejection>,
 ) -> Result<Response, ApiError> {
     let Json(body) = body?;
+    let ignored_fields = state
+        .observability
+        .note_ignored_fields(&ignored_response_fields(&body));
+    let response = handle_request(state, headers, body).await;
+    match response {
+        Ok(response) => Ok(with_ignored_fields_header(response, &ignored_fields)),
+        Err(error) => Ok(with_ignored_fields_header(
+            error.into_response(),
+            &ignored_fields,
+        )),
+    }
+}
+
+async fn handle_request(
+    state: GatewayState,
+    headers: HeaderMap,
+    body: Request,
+) -> Result<Response, ApiError> {
     let tools_specified = body.tools.is_some();
     let tools = normalize_tools(body.tools.as_deref().unwrap_or(&[]), false)?;
     let tool_choice_specified = !body.tool_choice.is_null();
@@ -58,6 +86,12 @@ pub(super) async fn handle(
     if items.is_empty() && body.previous_response_id.is_none() && !has_compaction {
         return Err(ApiError::invalid("Responses input is required"));
     }
+    let estimated_tokens = estimate_json_tokens(&json!({
+        "model": &body.model,
+        "instructions": &body.instructions,
+        "input": &body.input,
+        "tools": &body.tools,
+    }));
     let instructions_specified = body.instructions.is_some();
     let request = NormalizedTurnRequest {
         model: body.model,
@@ -72,42 +106,185 @@ pub(super) async fn handle(
         has_compaction,
         ..Default::default()
     };
-    let mut turn = dispatch(
+    let mut observation =
+        state
+            .observability
+            .begin("/v1/responses", &request.model, estimated_tokens);
+    let mut turn = match dispatch(
         &state.sessions,
         request,
         items,
         state.config.msg_api_version,
     )
-    .await?;
-    let projection = Projection::new(&turn);
+    .await
+    {
+        Ok(turn) => turn,
+        Err(error) => {
+            let detail = error.detail();
+            observation.finish(error.status.as_u16(), detail["code"].as_str(), "none");
+            return Err(error);
+        }
+    };
+    let projection = Projection::new(&turn, estimated_tokens.max(turn.estimated_input_tokens));
     if body.stream {
         let mode = turn.recovery.borrow().mode;
         let events = stream::unfold(
-            (projection, turn),
-            |(mut projection, mut turn)| async move {
-                let event = projection.next(&mut turn).await?;
+            (projection, turn, observation),
+            move |(mut projection, mut turn, mut observation)| async move {
+                let Some(event) = projection.next(&mut turn).await else {
+                    let recovery = recovery_name(turn.recovery.borrow().mode);
+                    observation.set_session_metrics(&turn.session_metrics.borrow());
+                    observation.finish(
+                        StatusCode::BAD_GATEWAY.as_u16(),
+                        Some("upstream_protocol_error"),
+                        recovery,
+                    );
+                    return None;
+                };
+                if is_first_content_event(&event) {
+                    observation.first_byte();
+                }
+                if let Some((status, error_code)) = terminal_metrics(&event) {
+                    if event["type"] == "response.completed"
+                        && let Some(source) = projection.usage_source
+                    {
+                        observation.set_usage_source(source);
+                    }
+                    let recovery = recovery_name(turn.recovery.borrow().mode);
+                    observation.set_session_metrics(&turn.session_metrics.borrow());
+                    observation.finish(status, error_code, recovery);
+                }
                 let name = event["type"].as_str().expect("Responses event type");
                 let frame = Event::default().event(name).data(event.to_string());
-                Some((Ok(frame), (projection, turn)))
+                Some((Ok(frame), (projection, turn, observation)))
             },
         );
         Ok(with_recovery(sse(events), mode))
     } else {
         let mut projection = projection;
         while let Some(event) = projection.next(&mut turn).await {
+            if is_first_content_event(&event) {
+                observation.first_byte();
+            }
             if let Some(status) = match event["type"].as_str() {
                 Some("response.completed") => Some(StatusCode::OK),
                 Some("response.failed") => Some(StatusCode::BAD_GATEWAY),
                 _ => None,
             } {
+                let error_code = event["response"]["error"]["code"].as_str();
                 let mode = turn.recovery.borrow().mode;
-                return Ok(with_recovery(
+                let recovery = recovery_name(mode);
+                if event["type"] == "response.completed"
+                    && let Some(source) = projection.usage_source
+                {
+                    observation.set_usage_source(source);
+                }
+                observation.set_session_metrics(&turn.session_metrics.borrow());
+                observation.finish(status.as_u16(), error_code, recovery);
+                let mut response = with_recovery(
                     (status, Json(event["response"].clone())).into_response(),
                     mode,
-                ));
+                );
+                if event["type"] == "response.completed"
+                    && let Some(source) = projection.usage_source
+                {
+                    response.headers_mut().insert(
+                        "x-today-usage-source",
+                        source.as_str().parse().expect("static usage source header"),
+                    );
+                }
+                return Ok(response);
             }
         }
-        Err(ApiError::upstream())
+        let mode = turn.recovery.borrow().mode;
+        observation.set_session_metrics(&turn.session_metrics.borrow());
+        observation.finish(
+            StatusCode::BAD_GATEWAY.as_u16(),
+            Some("upstream_protocol_error"),
+            recovery_name(mode),
+        );
+        Ok(with_recovery(ApiError::upstream().into_response(), mode))
+    }
+}
+
+fn ignored_response_fields(body: &Request) -> Vec<&'static str> {
+    let mut fields = Vec::new();
+    if let Some(reasoning) = body.reasoning.as_ref() {
+        for (key, name) in [
+            ("effort", "reasoning.effort"),
+            ("summary", "reasoning.summary"),
+        ] {
+            if reasoning.get(key).is_some_and(|value| !value.is_null()) {
+                fields.push(name);
+            }
+        }
+    }
+    if body
+        .truncation
+        .as_ref()
+        .is_some_and(|value| !value.is_null())
+    {
+        fields.push("truncation");
+    }
+    if body
+        .service_tier
+        .as_ref()
+        .is_some_and(|value| !value.is_null())
+    {
+        fields.push("service_tier");
+    }
+    if body.parallel_tool_calls == Some(false) {
+        fields.push("parallel_tool_calls=false");
+    }
+    if body
+        .max_output_tokens
+        .as_ref()
+        .is_some_and(|value| !value.is_null())
+    {
+        fields.push("max_output_tokens");
+    }
+    if body.store.is_some() {
+        fields.push("store");
+    }
+    if body.include.as_ref().is_some_and(|value| !value.is_null()) {
+        fields.push("include");
+    }
+    if body
+        .text
+        .as_ref()
+        .is_some_and(|value| !value["format"].is_null())
+    {
+        fields.push("text.format");
+    }
+    fields
+}
+
+fn is_first_content_event(event: &Value) -> bool {
+    let kind = event["type"].as_str().unwrap_or_default();
+    kind.ends_with(".delta")
+        || kind == "response.output_item.added"
+            && matches!(
+                event["item"]["type"].as_str(),
+                Some("function_call" | "custom_tool_call" | "local_shell_call")
+            )
+}
+
+fn terminal_metrics(event: &Value) -> Option<(u16, Option<&str>)> {
+    match event["type"].as_str()? {
+        "response.completed" => Some((StatusCode::OK.as_u16(), None)),
+        "response.failed" => Some((
+            StatusCode::BAD_GATEWAY.as_u16(),
+            event["response"]["error"]["code"].as_str(),
+        )),
+        _ => None,
+    }
+}
+
+fn recovery_name(mode: crate::bridge::RecoveryMode) -> &'static str {
+    match mode {
+        crate::bridge::RecoveryMode::None => "none",
+        crate::bridge::RecoveryMode::L1Backfill => "l1_backfill",
+        crate::bridge::RecoveryMode::Rebuilt => "rebuilt",
     }
 }
 
@@ -287,10 +464,15 @@ struct Projection {
     output: Vec<Value>,
     text: Option<TextItem>,
     finished: bool,
+    fallback_input_tokens: u64,
+    emitted_text_tokens: u64,
+    emitted_reasoning_tokens: u64,
+    emitted_tool_tokens: u64,
+    usage_source: Option<UsageSource>,
 }
 
 impl Projection {
-    fn new(turn: &TurnSubscription) -> Self {
+    fn new(turn: &TurnSubscription, fallback_input_tokens: u64) -> Self {
         let mut projection = Self {
             id: turn.response_id.clone(),
             model: turn.model.clone(),
@@ -300,6 +482,11 @@ impl Projection {
             output: Vec::new(),
             text: None,
             finished: false,
+            fallback_input_tokens,
+            emitted_text_tokens: 0,
+            emitted_reasoning_tokens: 0,
+            emitted_tool_tokens: 0,
+            usage_source: None,
         };
         let response = projection.response("in_progress", Value::Null, Value::Null);
         projection.emit("response.created", json!({"response": response}));
@@ -311,12 +498,24 @@ impl Projection {
         while self.events.is_empty() && !self.finished {
             match turn.events.recv().await {
                 Some(ActorTurnEvent::ReasoningDelta(delta)) => {
+                    self.emitted_reasoning_tokens = self
+                        .emitted_reasoning_tokens
+                        .saturating_add(estimate_text_tokens(&delta));
                     self.delta(TextKind::Reasoning, &delta)
                 }
-                Some(ActorTurnEvent::TextDelta(delta)) => self.delta(TextKind::Message, &delta),
+                Some(ActorTurnEvent::TextDelta(delta)) => {
+                    self.emitted_text_tokens = self
+                        .emitted_text_tokens
+                        .saturating_add(estimate_text_tokens(&delta));
+                    self.delta(TextKind::Message, &delta)
+                }
                 Some(ActorTurnEvent::ToolCalls(calls)) => {
                     self.finish_text();
                     for call in calls {
+                        self.emitted_tool_tokens = self.emitted_tool_tokens.saturating_add(
+                            estimate_text_tokens(&call.name)
+                                .saturating_add(estimate_text_tokens(&call.arguments.to_string())),
+                        );
                         self.tool_call(call);
                     }
                     self.complete(TokenUsage::default());
@@ -478,6 +677,18 @@ impl Projection {
 
     fn complete(&mut self, usage: TokenUsage) {
         self.finish_text();
+        let fallback_output = self
+            .emitted_text_tokens
+            .saturating_add(self.emitted_reasoning_tokens)
+            .saturating_add(self.emitted_tool_tokens)
+            .max(u64::from(!self.output.is_empty()));
+        let (usage, source) = resolve_usage(
+            usage,
+            self.fallback_input_tokens,
+            fallback_output,
+            self.emitted_reasoning_tokens,
+        );
+        self.usage_source = Some(source);
         let response = self.response(
             "completed",
             json!({

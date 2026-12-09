@@ -29,12 +29,15 @@ use crate::{
     },
 };
 
-use super::{chat_adapter, protocol::ApiError, responses_adapter, ui};
+use super::{
+    chat_adapter, observability::ObservabilityHub, protocol::ApiError, responses_adapter, ui,
+};
 
 #[derive(Clone)]
 pub struct GatewayState {
     pub config: GatewayConfig,
     pub sessions: SessionManager,
+    pub observability: ObservabilityHub,
     pub ui_csrf_token: String,
 }
 
@@ -44,6 +47,7 @@ impl GatewayState {
         Self {
             config,
             sessions,
+            observability: ObservabilityHub::default(),
             ui_csrf_token,
         }
     }

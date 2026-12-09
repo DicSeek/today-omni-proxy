@@ -153,7 +153,127 @@ async fn f10_completed_call_id_retry_is_idempotent() {
         .unwrap();
     assert_eq!(repeated.status().as_u16(), 200);
     let second_submit: Value = repeated.json().await.unwrap();
+    assert_eq!(second_submit["id"], first_submit["id"]);
     assert_eq!(second_submit["output"], first_submit["output"]);
+    let audit = gateway.mock.audit();
+    assert_eq!(audit.requests.len(), 1);
+    assert_eq!(audit.ws_opened, 1);
+    assert_eq!(audit.results.len(), initial_calls.len());
+    gateway.server.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn replaced_transcripts_rotate_the_conversation_and_clear_instructions() {
+    let goal = json!({"role": "user", "content": "Original task"});
+    let later = json!({"role": "user", "content": "A prior follow-up"});
+    let reply = json!({"role": "assistant", "content": "Done."});
+    for (replacement, empty_instructions) in [
+        (
+            json!([
+                {"role": "user", "content": "A different task"},
+                {"role": "assistant", "content": "A rewritten reply"}
+            ]),
+            false,
+        ),
+        (
+            json!([
+                goal,
+                {"role": "user", "content": "Another language model started to solve this problem and produced a summary of its thinking process.\n\nTask state after compaction."}
+            ]),
+            true,
+        ),
+        (
+            json!([
+                goal,
+                {"role": "assistant", "content": "A rewritten reply"},
+                later
+            ]),
+            false,
+        ),
+    ] {
+        let gateway = Gateway::start(Scenario::Simple).await;
+        let post = |mut body: Value| {
+            body["prompt_cache_key"] = json!("rewritten-transcript");
+            gateway.post(PATH, body)
+        };
+        post(json!({"input": [goal], "instructions": "STALE_INSTRUCTIONS"})).await;
+        post(json!({"input": [goal, reply, later]})).await;
+
+        let mut request = json!({"input": replacement});
+        if empty_instructions {
+            request["instructions"] = json!("");
+        }
+        post(request.clone()).await;
+        // An identical retry must stay on the newly rotated conversation.
+        post(request).await;
+
+        let audit = gateway.mock.audit();
+        assert_eq!(audit.requests.len(), 4);
+        let old_id = &audit.requests[1].payload["conversationId"];
+        let rotated = &audit.requests[2].payload;
+        let new_id = &audit.requests[3].payload["conversationId"];
+        assert_eq!(rotated["target"]["type"], "new_task");
+        assert!(old_id.is_string() && new_id.is_string());
+        assert_ne!(old_id, new_id);
+        let prompt = rotated["body"]["parts"][0]["text"].as_str().unwrap();
+        assert!(!prompt.contains("STALE_INSTRUCTIONS"), "{prompt}");
+        assert!(prompt.contains(replacement[1]["content"].as_str().unwrap()));
+        gateway.server.shutdown().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn full_and_incremental_continuations_keep_the_today_conversation() {
+    let gateway = Gateway::start(Scenario::Simple).await;
+    let post = |mut body: Value| {
+        body["prompt_cache_key"] = json!("normal-continuation");
+        gateway.post(PATH, body)
+    };
+    let goal = json!({"role": "user", "content": "Original task"});
+    let reply = json!({"role": "assistant", "content": "Done."});
+    let followup = json!({"role": "user", "content": "Continue the original task"});
+    post(json!({"input": [goal]})).await;
+    let full = json!({"input": [goal, reply, followup]});
+    post(full.clone()).await;
+    post(full).await;
+    post(json!({"input": [
+        {"role": "assistant", "content": "Do"},
+        {"type": "reasoning", "summary": []},
+        {"role": "assistant", "content": "ne."},
+        {"role": "user", "content": "Continue from the split reply"}
+    ]}))
+    .await;
+    post(json!({"input": "Incremental follow-up"})).await;
+    post(json!({"input": [
+        {"role": "developer", "content": "Use bullet points."},
+        {"role": "user", "content": "Summary of the conversation so far, please."}
+    ]}))
+    .await;
+    let latest: Value = post(json!({"input": [
+        reply,
+        {"role": "user", "content": "Follow up using only the latest reply"}
+    ]}))
+    .await
+    .json()
+    .await
+    .unwrap();
+    post(json!({
+        "previous_response_id": latest["id"],
+        "input": [
+            {"role": "assistant", "content": "Additional context supplied by the client"},
+            {"role": "user", "content": "Continue with the additional context"}
+        ]
+    }))
+    .await;
+
+    let audit = gateway.mock.audit();
+    assert_eq!(audit.requests.len(), 8);
+    let conversation_id = &audit.requests[1].payload["conversationId"];
+    assert!(conversation_id.is_string());
+    for request in &audit.requests[1..] {
+        assert_eq!(&request.payload["conversationId"], conversation_id);
+    }
+    assert_eq!(audit.ws_opened, 1);
     gateway.server.shutdown().await.unwrap();
 }
 
