@@ -117,7 +117,8 @@ fn redact_fragment(text: &str) -> String {
         format!("{}{MASK}", &captures[1])
     });
     let text = BEARER.replace_all(&text, MASK);
-    JWT.replace_all(&text, MASK).into_owned()
+    let text = JWT.replace_all(&text, MASK);
+    PHONE.replace_all(&text, MASK).into_owned()
 }
 
 pub fn redact_json(value: &Value) -> Value {
@@ -142,9 +143,9 @@ pub fn redact_json(value: &Value) -> Value {
 }
 
 pub fn init_logging(level: &str) {
-    let level = level
-        .parse::<tracing_subscriber::filter::LevelFilter>()
-        .unwrap_or(tracing_subscriber::filter::LevelFilter::INFO);
+    let parsed_level = level.parse::<tracing_subscriber::filter::LevelFilter>();
+    let invalid_level = parsed_level.is_err();
+    let level = parsed_level.unwrap_or(tracing_subscriber::filter::LevelFilter::INFO);
     let filter = tracing_subscriber::EnvFilter::new(format!(
         "off,today_codex_gateway={level},today_gw={level}"
     ));
@@ -153,6 +154,9 @@ pub fn init_logging(level: &str) {
         .with_ansi(false)
         .with_writer(RedactingStderr::default)
         .try_init();
+    if invalid_level {
+        tracing::warn!("invalid LOG_LEVEL; using INFO");
+    }
 }
 
 #[derive(Default)]
@@ -183,6 +187,16 @@ impl Drop for RedactingStderr {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn free_text_and_json_strings_redact_unlabelled_phone_numbers() {
+        assert_eq!(
+            redact_text("contact +86 13800138000 now"),
+            "contact [REDACTED] now"
+        );
+        let redacted = redact_json(&serde_json::json!({"message": "call 13800138000"}));
+        assert!(!redacted.to_string().contains("13800138000"));
+    }
     use serde_json::json;
 
     #[test]

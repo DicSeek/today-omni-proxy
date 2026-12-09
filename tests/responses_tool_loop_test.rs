@@ -12,6 +12,59 @@ use common::{
 };
 
 const PATH: &str = "/v1/responses";
+
+#[tokio::test]
+async fn json_rejections_distinguish_size_media_type_and_invalid_json() {
+    let gateway = Gateway::start(Scenario::Simple).await;
+    for path in [PATH, "/v1/chat/completions"] {
+        for (content_type, body, status, code, marker) in [
+            (
+                "application/json",
+                "x".repeat(32 * 1024 * 1024 + 1),
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "payload_too_large",
+                "[TGW-REQ-413]",
+            ),
+            (
+                "text/plain",
+                "{}".into(),
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                "unsupported_media_type",
+                "[TGW-REQ-415]",
+            ),
+            (
+                "application/json",
+                "{".into(),
+                StatusCode::BAD_REQUEST,
+                "invalid_json",
+                "[TGW-REQ-400]",
+            ),
+            (
+                "application/json",
+                r#"{"stream":"wrong-type"}"#.into(),
+                StatusCode::BAD_REQUEST,
+                "invalid_json",
+                "[TGW-REQ-400]",
+            ),
+        ] {
+            let response = gateway
+                .client
+                .post(gateway.url(path))
+                .header(header::CONTENT_TYPE, content_type)
+                .body(body)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), status);
+            let body: Value = response.json().await.unwrap();
+            assert_eq!(body["error"]["code"], code);
+            assert!(body["error"]["message"].as_str().unwrap().contains(marker));
+        }
+    }
+    assert!(gateway.mock.audit().requests.is_empty());
+    gateway.server.shutdown().await.unwrap();
+}
+
 const REASONING: &[&str] = &[
     "response.output_item.added",
     "response.reasoning_summary_part.added",

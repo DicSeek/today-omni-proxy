@@ -2,10 +2,14 @@
 name = "today-codex-gateway"
 version = "1.1.0"
 edition = "2024"
-rust-version = "1.89"
+rust-version = "1.100"
 license = "GPL-3.0-only"
 description = "Standalone local OpenAI Responses & Chat Completions gateway for Today AI (todayai.cn) with native device-tool RPC optimized for Codex"
 readme = "README.md"
+
+[workspace]
+members = ["."]
+resolver = "3"
 
 [[bin]]
 name = "today-gw"
@@ -42,3 +46,8 @@ windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Securit
 
 [dev-dependencies]
 tempfile = "3"
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+strip = "none"

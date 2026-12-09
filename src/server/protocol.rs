@@ -88,6 +88,12 @@ fn structured_message(status: StatusCode, code: &'static str, message: String) -
     }
     match code {
         "invalid_json" => "[TGW-REQ-400] 请求体不是有效 JSON。请检查语法和编码后重试。".into(),
+        "payload_too_large" => {
+            "[TGW-REQ-413] 请求体超过本地 32 MiB 上限。请压缩上下文或减少图片数量后重试。".into()
+        }
+        "unsupported_media_type" => {
+            "[TGW-REQ-415] 请求头的 Content-Type 必须是 application/json。".into()
+        }
         "not_found" => "[TGW-API-404] 请求的 API 路由不存在。请检查请求路径。".into(),
         "forbidden_host" => {
             "[TGW-SEC-403] 请求 Host 不在本地网关允许范围内。请通过绑定地址访问网关。".into()
@@ -130,10 +136,15 @@ impl From<JsonRejection> for ApiError {
             StatusCode::UNPROCESSABLE_ENTITY => StatusCode::BAD_REQUEST,
             status => status,
         };
+        let code = match status {
+            StatusCode::PAYLOAD_TOO_LARGE => "payload_too_large",
+            StatusCode::UNSUPPORTED_MEDIA_TYPE => "unsupported_media_type",
+            _ => "invalid_json",
+        };
         Self::new(
             status,
             "invalid_request_error",
-            "invalid_json",
+            code,
             "Expected a valid JSON request",
         )
     }

@@ -218,8 +218,12 @@ impl GatewayConfig {
         let config_path = config.data_dir.join("config.toml");
         match fs::read_to_string(&config_path) {
             Ok(contents) => {
-                let file: FileConfig = toml::from_str(&contents)
-                    .map_err(|_| ConfigError("invalid config.toml".into()))?;
+                let file: FileConfig = toml::from_str(&contents).map_err(|error| {
+                    ConfigError(format!(
+                        "invalid config.toml: {}",
+                        redact_text(&error.to_string())
+                    ))
+                })?;
                 config.apply_file(file);
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -565,6 +569,24 @@ fn default_sources() -> BTreeMap<String, ConfigSource> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn config_parse_error_keeps_location_and_redacts_secret() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("config.toml"),
+            "api_key = \"config-secret\" extra\n",
+        )
+        .unwrap();
+        let error = GatewayConfig::from_env_with_cli_data_dir(Some(dir.path()))
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(error.contains("line 1"));
+        assert!(error.contains("column"));
+        assert!(error.contains("api_key"));
+        assert!(!error.contains("config-secret"));
+    }
 
     #[test]
     fn config_file_overrides_defaults_and_records_its_source() {

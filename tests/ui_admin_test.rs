@@ -34,6 +34,59 @@ fn extract_csrf_token(html: &str) -> String {
 }
 
 #[tokio::test]
+async fn ui_json_rejections_distinguish_size_media_type_and_invalid_json() {
+    let gateway = Gateway::start(Scenario::Simple).await;
+    let html = gateway
+        .client
+        .get(gateway.url("/ui"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    let csrf = extract_csrf_token(&html);
+    for (content_type, body, status, code, message) in [
+        (
+            "application/json",
+            "x".repeat(1024 * 1024 + 1),
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "payload_too_large",
+            "1 MiB",
+        ),
+        (
+            "text/plain",
+            "{}".into(),
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "unsupported_media_type",
+            "application/json",
+        ),
+        (
+            "application/json",
+            "{".into(),
+            StatusCode::BAD_REQUEST,
+            "invalid_json",
+            "JSON",
+        ),
+    ] {
+        let response = gateway
+            .client
+            .post(gateway.url("/ui/api/accounts/send-otp"))
+            .header("X-Today-UI-Token", &csrf)
+            .header(header::CONTENT_TYPE, content_type)
+            .body(body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), status);
+        let body: Value = response.json().await.unwrap();
+        assert_eq!(body["error"]["code"], code);
+        assert!(body["error"]["message"].as_str().unwrap().contains(message));
+    }
+    gateway.server.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn ui_root_redirects_and_serves_secure_html() {
     let gw = Gateway::start(Scenario::Simple).await;
     let client = Client::builder().redirect(Policy::none()).build().unwrap();

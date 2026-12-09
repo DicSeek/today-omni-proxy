@@ -14,6 +14,7 @@ use tokio::{
 
 const TPM_WINDOW: Duration = Duration::from_secs(60);
 const QPS_WINDOW: Duration = Duration::from_secs(1);
+const MAX_CIRCUIT_RETRY_AFTER: Duration = Duration::from_secs(600);
 
 pub(crate) fn estimate_utf8_bytes_tokens(bytes: &[u8]) -> u64 {
     let ascii = bytes.iter().filter(|byte| byte.is_ascii()).count() as u64;
@@ -82,7 +83,9 @@ impl RequestControl {
 
     pub(crate) fn bind_jwt(&self, jwt: &str, account: &str) {
         use sha2::{Digest, Sha256};
-        self.jwt_accounts.lock().unwrap().insert(
+        let mut map = self.jwt_accounts.lock().unwrap();
+        map.retain(|_, bound| bound != account);
+        map.insert(
             hex::encode(Sha256::digest(jwt.as_bytes())),
             account.to_owned(),
         );
@@ -261,9 +264,14 @@ impl RequestControl {
                 let delay = retry_after
                     .unwrap_or(Duration::from_secs(60))
                     .max(Duration::from_secs(1));
-                let until = Instant::now()
-                    .checked_add(delay)
-                    .unwrap_or_else(|| Instant::now() + Duration::from_secs(86400 * 365));
+                if delay > MAX_CIRCUIT_RETRY_AFTER {
+                    tracing::warn!(
+                        original_secs = delay.as_secs(),
+                        clamped_secs = MAX_CIRCUIT_RETRY_AFTER.as_secs(),
+                        "clamping upstream circuit Retry-After"
+                    );
+                }
+                let until = Instant::now() + delay.min(MAX_CIRCUIT_RETRY_AFTER);
                 state.open_until = Some(
                     state
                         .open_until
@@ -387,6 +395,41 @@ mod tests {
             .extend([(now - Duration::from_secs(2), 10), (now, 20)]);
 
         assert_eq!(control.budget_usage(), (2, 1, 30));
+    }
+
+    #[test]
+    fn binding_new_jwt_removes_only_the_same_accounts_old_tokens() {
+        let control = control(100);
+        control.bind_jwt("first", "account-a");
+        control.bind_jwt("other", "account-b");
+        control.bind_jwt("replacement", "account-a");
+        assert_eq!(control.account_for_jwt("first"), None);
+        assert_eq!(
+            control.account_for_jwt("replacement").as_deref(),
+            Some("account-a")
+        );
+        assert_eq!(
+            control.account_for_jwt("other").as_deref(),
+            Some("account-b")
+        );
+        assert_eq!(control.jwt_accounts.lock().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn circuit_clamps_day_and_maximum_retry_after() {
+        for seconds in [86_400, u64::MAX] {
+            let control = control(100);
+            control
+                .observe(
+                    Ok(StatusCode::TOO_MANY_REQUESTS),
+                    Some(Duration::from_secs(seconds)),
+                )
+                .await;
+            let error = control.acquire().await.err().unwrap();
+            let delay = error.retry_after.unwrap();
+            assert!(delay <= MAX_CIRCUIT_RETRY_AFTER);
+            assert!(delay > MAX_CIRCUIT_RETRY_AFTER - Duration::from_secs(5));
+        }
     }
 
     #[tokio::test]

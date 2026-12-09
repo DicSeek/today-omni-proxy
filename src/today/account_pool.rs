@@ -138,6 +138,8 @@ struct RefreshFlight {
     receiver: RefreshReceiver,
 }
 
+const MAX_ACCOUNT_COOLDOWN: Duration = Duration::from_secs(1800);
+
 #[derive(Default)]
 struct AccountLocks {
     refresh: AsyncMutex<Option<RefreshFlight>>,
@@ -620,7 +622,9 @@ impl AccountPool {
             let mut flight = locks.refresh.lock().await;
             let mut record = self.record(account_id)?;
             if let Some(active) = flight.as_ref().filter(|active| {
-                active.revision == record.revision && active.jwt_generation == record.jwt_generation
+                active.revision == record.revision
+                    && active.jwt_generation == record.jwt_generation
+                    && active.receiver.has_changed().is_ok()
             }) {
                 active.receiver.clone()
             } else {
@@ -700,10 +704,11 @@ impl AccountPool {
                 self.0.http.control.bind_jwt(&jwt, account_id);
                 return Ok(jwt);
             }
-            if let Some(active) = flight
-                .as_ref()
-                .filter(|active| active.revision == record.revision)
-            {
+            if let Some(active) = flight.as_ref().filter(|active| {
+                active.revision == record.revision
+                    && active.jwt_generation == record.jwt_generation
+                    && active.receiver.has_changed().is_ok()
+            }) {
                 active.receiver.clone()
             } else {
                 let record = self.invalidate_jwt(account_id, record.revision)?;
@@ -1286,13 +1291,16 @@ fn apply_failure(state: &mut AccountState, error: &TodayHttpError, refresh: bool
                 .retry_after
                 .unwrap_or(DEFAULT_COOLDOWN)
                 .max(Duration::from_secs(1));
-            let retry = TimeDelta::from_std(retry).unwrap_or(TimeDelta::MAX);
+            if retry > MAX_ACCOUNT_COOLDOWN {
+                tracing::warn!(
+                    original_secs = retry.as_secs(),
+                    clamped_secs = MAX_ACCOUNT_COOLDOWN.as_secs(),
+                    "clamping account cooldown Retry-After"
+                );
+            }
+            let retry = TimeDelta::seconds(retry.min(MAX_ACCOUNT_COOLDOWN).as_secs() as i64);
             state.status = AccountStatus::Cooldown;
-            state.cooldown_until = Some(
-                Utc::now()
-                    .checked_add_signed(retry)
-                    .unwrap_or(DateTime::<Utc>::MAX_UTC),
-            );
+            state.cooldown_until = Some(Utc::now() + retry);
             state.status_reason = reason;
         }
         Some(StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) if refresh => {
@@ -1323,6 +1331,112 @@ mod tests {
     use tokio::net::TcpListener;
 
     use super::*;
+
+    #[test]
+    fn account_cooldown_clamps_day_and_maximum_retry_after() {
+        for seconds in [86_400, u64::MAX] {
+            let mut state = AccountState::default();
+            let mut error = TodayHttpError::new(HttpErrorKind::HttpStatus, "rate limited");
+            error.status = Some(StatusCode::TOO_MANY_REQUESTS);
+            error.retry_after = Some(Duration::from_secs(seconds));
+            let before = Utc::now();
+            apply_failure(&mut state, &error, false);
+            let until = state.cooldown_until.unwrap();
+            assert_eq!(state.status, AccountStatus::Cooldown);
+            assert!(until >= before + TimeDelta::minutes(30));
+            assert!(until <= Utc::now() + TimeDelta::minutes(30));
+            let encoded = serde_json::to_string(&state).unwrap();
+            let restored: AccountState = serde_json::from_str(&encoded).unwrap();
+            assert_eq!(restored.cooldown_until, Some(until));
+        }
+    }
+
+    #[tokio::test]
+    async fn jwt_refresh_recovers_after_panicked_and_cancelled_flights() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let calls = Arc::new(AtomicUsize::new(0));
+        let app = Router::new().route("/api/token", axum::routing::post({
+            let calls = calls.clone();
+            move || {
+                let calls = calls.clone();
+                async move {
+                    let index = calls.fetch_add(1, Ordering::SeqCst);
+                    Json(json!({"token": format!("fresh-{index}"), "expiresAt": Utc::now().timestamp() + 3600}))
+                }
+            }
+        }));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let dir = TempDir::new().unwrap();
+        let config = GatewayConfig {
+            auth_base_url: format!("http://{address}"),
+            data_dir: dir.path().to_path_buf(),
+            upstream_rpm: 60_000,
+            upstream_qps: 1_000,
+            upstream_jitter_ms: 0,
+            ..Default::default()
+        };
+        let pool = AccountPool::open(&config, StorageMode::Plain).unwrap();
+        for unauthorized in [false, true] {
+            for panic_task in [false, true] {
+                pool.upsert_account(
+                    "acct",
+                    crate::today::auth::parse_session_cookie_input(
+                        "better-auth.session_token=test",
+                    )
+                    .unwrap(),
+                    Some(JwtCredential {
+                        token: "old-jwt".into(),
+                        expires_at: Utc::now() - TimeDelta::seconds(1),
+                    }),
+                )
+                .unwrap();
+                let record = pool.record("acct").unwrap();
+                let locks = pool.locks("acct");
+                let (tx, mut rx) = watch::channel(None);
+                *locks.refresh.lock().await = Some(RefreshFlight {
+                    revision: record.revision,
+                    jwt_generation: record.jwt_generation,
+                    receiver: rx.clone(),
+                });
+                let task = tokio::spawn(async move {
+                    let _sender = tx;
+                    if panic_task {
+                        panic!("simulated refresh panic");
+                    }
+                    std::future::pending::<()>().await;
+                });
+                if !panic_task {
+                    task.abort();
+                }
+                let error = task.await.unwrap_err();
+                assert_eq!(error.is_panic(), panic_task);
+                assert!(
+                    tokio::time::timeout(Duration::from_secs(2), rx.changed())
+                        .await
+                        .unwrap()
+                        .is_err()
+                );
+                let before = calls.load(Ordering::SeqCst);
+                let refreshed = tokio::time::timeout(Duration::from_secs(5), async {
+                    if unauthorized {
+                        pool.refresh_on_unauthorized("acct", "old-jwt").await
+                    } else {
+                        pool.jwt("acct").await
+                    }
+                })
+                .await
+                .unwrap()
+                .unwrap();
+                assert_eq!(refreshed, format!("fresh-{before}"));
+                assert_eq!(calls.load(Ordering::SeqCst), before + 1);
+                assert!(locks.refresh.lock().await.is_none());
+            }
+        }
+        pool.0.tasks.shutdown().await;
+        server.abort();
+    }
 
     #[tokio::test]
     async fn resolve_model_id_maps_cached_aliases_and_preserves_mode_prefix() {

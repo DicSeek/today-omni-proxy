@@ -23,6 +23,8 @@ searches. Error messages are redacted before they are returned.
 | --- | ---: | --- |
 | `invalid_request` | 400 | The request body, content, tool declaration, or tool result is invalid. The message includes the rejected condition; correct the request and retry. |
 | `invalid_json` | 400 | The body could not be decoded as JSON. Check the request syntax and encoding. |
+| `payload_too_large` | 413 | `[TGW-REQ-413]` The API body exceeds the local 32 MiB limit. Reduce context or images before retrying. The management UI has a separate 1 MiB limit. |
+| `unsupported_media_type` | 415 | `[TGW-REQ-415]` Set the request Content-Type to `application/json`. |
 | `invalid_gateway_configuration` | 400 | The request cannot be used with the configured Today tools. Check the local tool configuration in `/ui`. |
 | `local_tpm_limit_exceeded` | 400 | One request exceeds the configured local TPM budget. Run `/compact` in Codex, lower the conversation context, or adjust `TODAY_GW_UPSTREAM_TPM` (legacy `TODAY_UPSTREAM_TPM`) and restart the gateway. |
 | `local_tpm_limit_exceeded` | 429 | The local rolling one-minute TPM budget is temporarily full. Wait for the `Retry-After` interval; the message gives the approximate wait when available. Adjust the configured budget only if that is appropriate for the upstream account. |

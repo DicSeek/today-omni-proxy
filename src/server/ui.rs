@@ -84,7 +84,18 @@ impl From<JsonRejection> for UiError {
             StatusCode::UNPROCESSABLE_ENTITY => StatusCode::BAD_REQUEST,
             status => status,
         };
-        Self::new(status, "invalid_json", "请求 JSON 格式无效")
+        let (code, message) = match status {
+            StatusCode::PAYLOAD_TOO_LARGE => (
+                "payload_too_large",
+                "请求体超过本地管理接口 1 MiB 上限。请减少请求内容后重试。",
+            ),
+            StatusCode::UNSUPPORTED_MEDIA_TYPE => (
+                "unsupported_media_type",
+                "请求头的 Content-Type 必须是 application/json。",
+            ),
+            _ => ("invalid_json", "请求 JSON 格式无效"),
+        };
+        Self::new(status, code, message)
     }
 }
 

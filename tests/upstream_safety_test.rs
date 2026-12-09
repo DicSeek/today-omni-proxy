@@ -205,6 +205,47 @@ async fn unavailable_account_proxy_does_not_fall_back_to_direct() {
 }
 
 #[tokio::test]
+async fn tool_sync_rejection_preserves_status_without_trying_another_account() {
+    for status in [
+        StatusCode::TOO_MANY_REQUESTS,
+        StatusCode::FORBIDDEN,
+        StatusCode::UNAVAILABLE_FOR_LEGAL_REASONS,
+    ] {
+        let mock = MockToday::start(Faults {
+            tools_failure_status: Some(status),
+            ..Faults::default()
+        })
+        .await;
+        let dir = tempfile::tempdir().unwrap();
+        let manager = mock.manager(&mock.config(dir.path()));
+        MockToday::add_account(&manager, "first", 3600);
+        MockToday::add_account(&manager, "second", 3600);
+        let result = manager
+            .dispatch_turn(NormalizedTurnRequest {
+                preferred_account_id: Some("first".into()),
+                messages: vec![NormalizedMessage::new("user", "hello")],
+                tools: vec![today_codex_gateway::bridge::NormalizedTool {
+                    name: "example_tool".into(),
+                    namespace: None,
+                    kind: today_codex_gateway::bridge::ToolKind::Function,
+                    description: String::new(),
+                    parameters: json!({"type": "object"}),
+                    format: None,
+                }],
+                ..Default::default()
+            })
+            .await;
+        let error = result.err().expect("tool sync must stop the turn");
+        assert_eq!(error.status, Some(status));
+        let audit = mock.audit();
+        assert_eq!(audit.ws_opened, 1);
+        assert_eq!(audit.tool_catalogs.values().map(Vec::len).sum::<usize>(), 1);
+        assert!(audit.requests.is_empty());
+        manager.shutdown().await;
+    }
+}
+
+#[tokio::test]
 async fn challenge_in_successful_http_response_quarantines_account_and_stops_other_accounts() {
     let mock = MockToday::start(Faults {
         pricing_override: Some(serde_json::json!({"error": {"code": "CAPTCHA_REQUIRED", "message": "complete challenge"}})),

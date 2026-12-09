@@ -1076,13 +1076,7 @@ impl TodaySessionActor {
                 {
                     Ok(ws) => ws,
                     Err(error) => {
-                        if error.status.is_some_and(|status| {
-                            status == StatusCode::TOO_MANY_REQUESTS
-                                || status == StatusCode::FORBIDDEN
-                                || status == StatusCode::UNAVAILABLE_FOR_LEGAL_REASONS
-                        }) || error.enforcement
-                            || error.kind == HttpErrorKind::Unavailable
-                        {
+                        if is_fatal_egress_or_unavailable(&error) {
                             return Err(error);
                         }
                         failure = Some(error);
@@ -1094,6 +1088,9 @@ impl TodaySessionActor {
                     sync_tools_with_retry(&self.accounts, &account, &mut jwt, &mut lease, mapper)
                         .await
                 {
+                    if is_fatal_egress_or_unavailable(&error) {
+                        return Err(error);
+                    }
                     failure = Some(error);
                     continue;
                 }
@@ -2317,13 +2314,32 @@ pub(super) fn replay_outcome(outcome: CachedTurnOutcome) -> TurnSubscription {
     }
 }
 
+fn is_fatal_egress_or_unavailable(error: &TodayHttpError) -> bool {
+    matches!(
+        error.status,
+        Some(
+            StatusCode::TOO_MANY_REQUESTS
+                | StatusCode::FORBIDDEN
+                | StatusCode::UNAVAILABLE_FOR_LEGAL_REASONS
+        )
+    ) || error.enforcement
+        || error.kind == HttpErrorKind::Unavailable
+}
+
 fn append_update(
     current: &mut String,
     snapshot: Option<String>,
     delta: Option<String>,
 ) -> Option<String> {
     if let Some(snapshot) = snapshot {
-        let suffix = snapshot.strip_prefix(current.as_str())?;
+        let Some(suffix) = snapshot.strip_prefix(current.as_str()) else {
+            tracing::warn!(
+                current_bytes = current.len(),
+                snapshot_bytes = snapshot.len(),
+                "discarding non-prefix recovery snapshot"
+            );
+            return None;
+        };
         if suffix.is_empty() {
             return None;
         }

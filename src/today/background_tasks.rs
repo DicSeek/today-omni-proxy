@@ -13,7 +13,13 @@ impl Default for BackgroundTasks {
 impl BackgroundTasks {
     pub(super) fn spawn(&self, task: impl Future<Output = ()> + Send + 'static) {
         if let Some(tasks) = self.0.lock().unwrap().as_mut() {
-            while tasks.try_join_next().is_some() {}
+            while let Some(result) = tasks.try_join_next() {
+                if let Err(error) = result
+                    && error.is_panic()
+                {
+                    tracing::error!("background task panicked");
+                }
+            }
             tasks.spawn(task);
         }
     }

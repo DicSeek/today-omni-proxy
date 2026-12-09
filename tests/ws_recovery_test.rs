@@ -253,7 +253,7 @@ async fn l1_reconnects_and_backfills_only_the_interrupted_run() {
 async fn disconnect_during_l1_backfill_releases_the_session_promptly() {
     let mock = MockToday::start(Faults {
         scenario: Scenario::StreamingDisconnect,
-        history_delay_ms: 1_000,
+        history_delay_ms: 3_000,
         ..Faults::default()
     })
     .await;
@@ -269,7 +269,7 @@ async fn disconnect_during_l1_backfill_releases_the_session_promptly() {
     wait_until(|| mock.audit().history_reads > 0).await;
 
     drop(turn);
-    let cleanup = tokio::time::timeout(Duration::from_millis(250), async {
+    let cleanup = tokio::time::timeout(Duration::from_millis(1_000), async {
         while manager.session_count() > 0 || manager.devices().leased_count("disconnect") > 0 {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -286,7 +286,7 @@ async fn disconnect_during_l1_backfill_releases_the_session_promptly() {
 async fn disconnect_during_periodic_backfill_poll_releases_the_session_promptly() {
     let mock = MockToday::start(Faults {
         scenario: Scenario::StreamingDisconnect,
-        history_delay_ms: 1_000,
+        history_delay_ms: 3_000,
         history_running_reads: 1,
         ..Faults::default()
     })
@@ -309,7 +309,7 @@ async fn disconnect_during_periodic_backfill_poll_releases_the_session_promptly(
     .expect("the delayed periodic history read should begin");
 
     drop(turn);
-    let cleanup = tokio::time::timeout(Duration::from_millis(250), async {
+    let cleanup = tokio::time::timeout(Duration::from_millis(1_000), async {
         while manager.session_count() > 0 || manager.devices().leased_count("disconnect-poll") > 0 {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }

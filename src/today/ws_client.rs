@@ -11,8 +11,10 @@ use tokio::{
     time::{Instant, Interval},
 };
 use tokio_tungstenite::{
-    client_async_tls_with_config, connect_async,
-    tungstenite::{Error as WsError, Message, client::IntoClientRequest},
+    client_async_tls_with_config, connect_async_with_config,
+    tungstenite::{
+        Error as WsError, Message, client::IntoClientRequest, protocol::WebSocketConfig,
+    },
 };
 
 use crate::{
@@ -24,11 +26,19 @@ use crate::{
 
 use super::{
     constants,
-    http_client::{HttpErrorKind, TodayHttpClient, TodayHttpError, WsTicket, string_from},
+    http_client::{
+        HttpErrorKind, TodayHttpClient, TodayHttpError, WsTicket, parse_retry_after, string_from,
+    },
     request_control::estimate_text_tokens,
 };
 
 const MAX_WS_FRAME_BYTES: usize = 4 * 1024 * 1024;
+
+fn websocket_config() -> WebSocketConfig {
+    WebSocketConfig::default()
+        .max_message_size(Some(MAX_WS_FRAME_BYTES))
+        .max_frame_size(Some(MAX_WS_FRAME_BYTES))
+}
 
 pub struct InvocationRequest {
     pub origin_id: String,
@@ -768,23 +778,19 @@ impl TodayWsClient {
             }
         }
         let _permit = http.control.acquire().await?;
+        let ws_config = websocket_config();
         let connection = if let Some(proxy) = http.proxy_for_jwt(jwt) {
             let stream = proxy_tunnel(&proxy, &url).await?;
-            client_async_tls_with_config(request, stream, None, None).await
+            client_async_tls_with_config(request, stream, Some(ws_config), None).await
         } else {
-            connect_async(request).await
+            connect_async_with_config(request, Some(ws_config), false).await
         };
         let connection = connection.map_err(|error| {
             let mut failure = ws_error("Today WebSocket connection failed");
             if let tokio_tungstenite::tungstenite::Error::Http(response) = error {
                 failure.kind = HttpErrorKind::HttpStatus;
                 failure.status = reqwest::StatusCode::from_u16(response.status().as_u16()).ok();
-                failure.retry_after = response
-                    .headers()
-                    .get("retry-after")
-                    .and_then(|value| value.to_str().ok())
-                    .and_then(|value| value.parse().ok())
-                    .map(Duration::from_secs);
+                failure.retry_after = parse_retry_after(response.headers());
                 if let Some(body) = response.body() {
                     failure.enforcement =
                         super::http_client::enforcement_signal(&String::from_utf8_lossy(body));
@@ -1658,5 +1664,74 @@ mod tests {
             .unwrap();
         drop(stream);
         proxy.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn handshake_429_parses_retry_after_date() {
+        use axum::{
+            Json, Router,
+            routing::{get, post},
+        };
+        let retry = (chrono::Utc::now() + chrono::TimeDelta::minutes(2)).to_rfc2822();
+        let app = Router::new()
+            .route(
+                constants::WS_TICKET,
+                post(|| async { Json(json!({"ticket": "test-ticket"})) }),
+            )
+            .route(
+                constants::WS_PATH,
+                get(move || {
+                    let retry = retry.clone();
+                    async move {
+                        (
+                            reqwest::StatusCode::TOO_MANY_REQUESTS,
+                            [("retry-after", retry)],
+                        )
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let config = GatewayConfig {
+            api_base_url: format!("http://{address}"),
+            ws_base_url: format!("ws://{address}"),
+            upstream_rpm: 60_000,
+            upstream_qps: 1_000,
+            upstream_jitter_ms: 0,
+            ..Default::default()
+        };
+        let http = TodayHttpClient::new(&config).unwrap();
+        let error = TodayWsClient::connect(&config, &http, "test-jwt", "device")
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(error.status, Some(reqwest::StatusCode::TOO_MANY_REQUESTS));
+        assert!((115..=120).contains(&error.retry_after.unwrap().as_secs()));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn oversized_frame_is_rejected_from_header_without_reading_payload() {
+        use tokio_tungstenite::{
+            WebSocketStream,
+            tungstenite::{error::CapacityError, protocol::Role},
+        };
+        let (client, mut server) = tokio::io::duplex(64);
+        let mut socket =
+            WebSocketStream::from_raw_socket(client, Role::Client, Some(websocket_config())).await;
+        // Advertise a frame over 4 MiB but send no body and keep the connection open.
+        // A reader that waits for the payload instead of rejecting the header will time out.
+        let size = MAX_WS_FRAME_BYTES as u64 + 1;
+        server.write_all(&[0x82, 127]).await.unwrap();
+        server.write_all(&size.to_be_bytes()).await.unwrap();
+        let error = tokio::time::timeout(Duration::from_secs(2), socket.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap_err();
+        assert!(
+            matches!(error, WsError::Capacity(CapacityError::MessageTooLong { size: actual, max_size }) if actual == size as usize && max_size == MAX_WS_FRAME_BYTES)
+        );
     }
 }

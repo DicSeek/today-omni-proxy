@@ -58,6 +58,7 @@ pub struct Faults {
     pub message_delay_ms: u64,
     pub exchange_delay_ms: Option<u64>,
     pub tools_delay_ms: Option<u64>,
+    pub tools_failure_status: Option<StatusCode>,
     pub late_tool_delay_ms: Option<u64>,
     pub live_resume_ticks: bool,
     pub history_delay_ms: u64,
@@ -425,6 +426,9 @@ async fn tools(
         .entry(id)
         .or_default()
         .push(payload);
+    if let Some(status) = state.faults.tools_failure_status {
+        return status;
+    }
     StatusCode::NO_CONTENT
 }
 

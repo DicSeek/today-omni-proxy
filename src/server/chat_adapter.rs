@@ -75,11 +75,13 @@ async fn handle_request(
     if body.messages.is_empty() {
         return Err(ApiError::invalid("Chat messages are required"));
     }
-    let estimated_tokens = estimate_json_tokens(&serde_json::json!({
-        "model": &body.model,
-        "messages": &body.messages,
-        "tools": &body.tools,
-    }));
+    let estimated_tokens = body
+        .messages
+        .iter()
+        .chain(body.tools.iter().flatten())
+        .fold(estimate_text_tokens(&body.model), |sum, value| {
+            sum.saturating_add(estimate_json_tokens(value))
+        });
     let mut items = Vec::new();
     let mut instructions = Vec::new();
     for message in &body.messages {

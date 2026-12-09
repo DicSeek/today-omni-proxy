@@ -86,12 +86,12 @@ async fn handle_request(
     if items.is_empty() && body.previous_response_id.is_none() && !has_compaction {
         return Err(ApiError::invalid("Responses input is required"));
     }
-    let estimated_tokens = estimate_json_tokens(&json!({
-        "model": &body.model,
-        "instructions": &body.instructions,
-        "input": &body.input,
-        "tools": &body.tools,
-    }));
+    let estimated_tokens = body.tools.iter().flatten().fold(
+        estimate_text_tokens(&body.model)
+            .saturating_add(body.instructions.as_deref().map_or(0, estimate_text_tokens))
+            .saturating_add(estimate_json_tokens(&body.input)),
+        |sum, value| sum.saturating_add(estimate_json_tokens(value)),
+    );
     let instructions_specified = body.instructions.is_some();
     let request = NormalizedTurnRequest {
         model: body.model,

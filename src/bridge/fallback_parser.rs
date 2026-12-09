@@ -39,14 +39,26 @@ pub fn parse_fallback_calls(text: &str, enabled: bool) -> Vec<FallbackInvocation
                             .replace("&apos;", "'")
                             .replace("&amp;", "&");
                         let value = match param.get(2).map(|value| value.as_str()) {
-                            Some("false") => serde_json::from_str(&content).ok()?,
+                            Some("false") => match serde_json::from_str(&content) {
+                                Ok(value) => value,
+                                Err(_) => {
+                                    tracing::warn!(
+                                        "discarding fallback tool call with invalid JSON parameter"
+                                    );
+                                    return None;
+                                }
+                            },
                             _ => Value::String(content),
                         };
                         if args.insert(param[1].to_owned(), value).is_some() {
+                            tracing::warn!(
+                                "discarding fallback tool call with duplicate parameter"
+                            );
                             return None;
                         }
                     }
                     if args.is_empty() && !body.trim().is_empty() {
+                        tracing::warn!("discarding fallback tool call with invalid parameters");
                         return None;
                     }
                     args

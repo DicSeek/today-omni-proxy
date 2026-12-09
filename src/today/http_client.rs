@@ -2,7 +2,7 @@ use std::{fmt, sync::Arc, time::Duration};
 
 use super::request_control::{RequestControl, estimate_text_tokens, estimate_utf8_bytes_tokens};
 use axum::http::StatusCode;
-use reqwest::{Client, Method, RequestBuilder, Response, Url, multipart};
+use reqwest::{Client, Method, RequestBuilder, Response, Url, header::HeaderMap, multipart};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -21,6 +21,20 @@ use super::constants;
 
 pub(crate) const LOCAL_TPM_LIMIT_EXCEEDED_PREFIX: &str =
     "local upstream TPM limit exceeded by single request";
+
+pub(crate) fn parse_retry_after(headers: &HeaderMap) -> Option<Duration> {
+    let value = headers.get("retry-after")?.to_str().ok()?.trim();
+    value
+        .parse::<u64>()
+        .ok()
+        .map(Duration::from_secs)
+        .or_else(|| {
+            let at = chrono::DateTime::parse_from_rfc2822(value).ok()?;
+            (at.with_timezone(&chrono::Utc) - chrono::Utc::now())
+                .to_std()
+                .ok()
+        })
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum HttpErrorKind {
@@ -70,22 +84,7 @@ impl TodayHttpError {
         // - `Retry-After` accepts either delta-seconds or an RFC 2822 date, as
         //   implemented here; absent or invalid values leave the delay unset.
         // - This is local client policy, not a claim about a captured Today response.
-        error.retry_after = response
-            .headers()
-            .get("retry-after")
-            .and_then(|value| value.to_str().ok())
-            .and_then(|value| {
-                value
-                    .parse::<u64>()
-                    .ok()
-                    .map(Duration::from_secs)
-                    .or_else(|| {
-                        let at = chrono::DateTime::parse_from_rfc2822(value).ok()?;
-                        (at.with_timezone(&chrono::Utc) - chrono::Utc::now())
-                            .to_std()
-                            .ok()
-                    })
-            });
+        error.retry_after = parse_retry_after(response.headers());
         error
     }
 
@@ -1031,6 +1030,32 @@ mod tests {
     use tokio::net::TcpListener;
 
     use super::*;
+
+    #[test]
+    fn retry_after_accepts_seconds_dates_and_rejects_invalid_values() {
+        let mut headers = HeaderMap::new();
+        assert_eq!(parse_retry_after(&headers), None);
+        for seconds in [0, 86_400, u64::MAX] {
+            headers.insert("retry-after", seconds.to_string().parse().unwrap());
+            assert_eq!(
+                parse_retry_after(&headers),
+                Some(Duration::from_secs(seconds))
+            );
+        }
+        for value in [
+            "-1",
+            "invalid",
+            "18446744073709551616",
+            "Wed, 01 Jan 2020 00:00:00 +0000",
+        ] {
+            headers.insert("retry-after", value.parse().unwrap());
+            assert_eq!(parse_retry_after(&headers), None);
+        }
+        let future = chrono::Utc::now() + chrono::TimeDelta::minutes(2);
+        headers.insert("retry-after", future.to_rfc2822().parse().unwrap());
+        let duration = parse_retry_after(&headers).unwrap();
+        assert!((118..=120).contains(&duration.as_secs()));
+    }
 
     async fn send_with_mock_error(status: StatusCode, body: &'static str) -> TodayHttpError {
         send_with_mock_error_and_jwt(status, body.to_owned(), "jwt-test").await
