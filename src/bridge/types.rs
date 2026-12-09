@@ -22,6 +22,28 @@ pub struct NormalizedTurnRequest {
     pub instructions_specified: bool,
 }
 
+impl NormalizedTurnRequest {
+    pub(crate) fn routing_fingerprint(&self) -> [u8; 32] {
+        let mut hasher = Sha256::new();
+        for field in [&self.model, &self.instructions] {
+            hasher.update(field.len().to_le_bytes());
+            hasher.update(field.as_bytes());
+        }
+        hasher.update(history_fingerprint(&self.messages));
+        hasher.update(serde_json::to_vec(&self.tools).unwrap_or_default());
+        hasher.update(serde_json::to_vec(&self.tool_choice).unwrap_or_default());
+        hasher.update([self.has_compaction as u8]);
+        hasher.finalize().into()
+    }
+
+    pub(crate) fn can_fork(&self) -> bool {
+        self.session_key.is_some()
+            && self.previous_response_id.is_none()
+            && self.tool_outputs.is_empty()
+            && !self.has_compaction
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub struct NormalizedMessage {
     pub role: String,

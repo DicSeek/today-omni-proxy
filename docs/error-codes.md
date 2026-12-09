@@ -22,6 +22,7 @@ searches. Error messages are redacted before they are returned.
 | Code | HTTP status | Meaning and next step |
 | --- | ---: | --- |
 | `invalid_request` | 400 | The request body, content, tool declaration, or tool result is invalid. The message includes the rejected condition; correct the request and retry. |
+| `tool_catalog_rejected` | 400 | `[TGW-TOOLS-400]` The upstream rejected the synchronized tool catalog. Reduce the number of tools enabled in the client and retry. DSH tool catalogs are limited to 256 advertised entries, with core workspace tools retained first. |
 | `invalid_json` | 400 | The body could not be decoded as JSON. Check the request syntax and encoding. |
 | `payload_too_large` | 413 | `[TGW-REQ-413]` The API body exceeds the local 32 MiB limit. Reduce context or images before retrying. The management UI has a separate 1 MiB limit. |
 | `unsupported_media_type` | 415 | `[TGW-REQ-415]` Set the request Content-Type to `application/json`. |
@@ -30,7 +31,7 @@ searches. Error messages are redacted before they are returned.
 | `local_tpm_limit_exceeded` | 429 | The local rolling one-minute TPM budget is temporarily full. Wait for the `Retry-After` interval; the message gives the approximate wait when available. Adjust the configured budget only if that is appropriate for the upstream account. |
 | `rate_limit_exceeded` | 429 | The upstream returned a rate-limit response, or an upstream cooldown is active. Follow `Retry-After` when present. The gateway does not switch accounts and resend after an upstream rate limit. |
 | `previous_response_not_found` | 400 | `previous_response_id` is unknown to this gateway process. Send a valid ID or resend the full conversation history. |
-| `session_busy` | 409 | The session is still running or is waiting for tool results. Submit the pending tool results before starting another turn. |
+| `session_busy` | 409 | The request repeats an in-flight turn, references an active response, or attempts a new turn while tools are pending. Identical ordinary requests must not execute twice. Distinct full-history requests using the same session key may be assigned an independent session; requests waiting for tool results are not forked. |
 | `device_slots_busy` | 503 | All connector device slots are occupied. Follow `Retry-After` when present, wait for a session to finish, or inspect active sessions in `/ui`. |
 | `account_quarantined` | 403, 451, or 503 | The upstream refused the account request, or no eligible local account is available because accounts are cooling down, quarantined, or unavailable. Inspect account state in `/ui`. A 403/451 response is not retried on another account. |
 | `account_authentication_failed` | 401 | The Today account credential expired and refresh did not recover it. Reauthenticate or import credentials for an account you own in `/ui`. |
@@ -48,6 +49,7 @@ searches. Error messages are redacted before they are returned.
 | `TGW-REQ-*` | Request parsing and validation |
 | `TGW-BUDGET-*` | Local rate and token budgets |
 | `TGW-UP-*` | Upstream transport, protocol, and rate responses |
+| `TGW-TOOLS-*` | Upstream tool catalog synchronization |
 | `TGW-ACC-*` | Today account authentication or availability |
 | `TGW-DEV-*` | Connector device slots |
 | `TGW-SESSION-*` | Session state and routing |

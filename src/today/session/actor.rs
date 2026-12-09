@@ -278,6 +278,7 @@ impl TodaySessionActor {
                     self.binding.take();
                     self.conversation_id = None;
                     self.evicted = true;
+                    tracing::debug!(actor_id = %self.id, "Preempted idle session");
                     let _ = reply.send(true);
                 } else {
                     let _ = reply.send(false);
@@ -323,6 +324,12 @@ impl TodaySessionActor {
             )
         };
         if !allowed {
+            tracing::debug!(
+                actor_id = %self.id,
+                state = ?self.state,
+                has_tool_outputs = !request.tool_outputs.is_empty(),
+                "Rejected Today turn because the session cannot accept it"
+            );
             let _ = reply.send(Err(actor_error(
                 "Today session is busy or waiting for tool outputs",
             )
@@ -408,7 +415,6 @@ impl TodaySessionActor {
                 metrics.loop_warning = self.loop_warning;
             });
         }
-        let session_key = request.session_key.clone();
         let requested_model = request.model.trim().to_owned();
         let model_name = if requested_model.is_empty() {
             self.model.clone()
@@ -450,6 +456,7 @@ impl TodaySessionActor {
         };
         match result {
             Ok(()) => {
+                tracing::debug!(actor_id = %self.id, "Completed concurrent session branch");
                 let estimated_input_tokens = self.estimated_context_tokens();
                 let model = if model_name.is_empty() {
                     self.model.clone()
@@ -460,7 +467,7 @@ impl TodaySessionActor {
                     turn.model_name = model.clone();
                     turn.estimated_input_tokens = estimated_input_tokens;
                 }
-                self.register_response(&response_id, session_key);
+                self.register_response(&response_id);
                 if reply
                     .send(Ok(TurnSubscription {
                         response_id,
@@ -479,7 +486,12 @@ impl TodaySessionActor {
                 let _ = reply.send(Err(error.into()));
             }
             Err(TurnSetupError::Failed(error)) => {
-                self.fail(&error.to_string());
+                if error.status == Some(StatusCode::BAD_REQUEST) {
+                    self.release_active_route();
+                    self.clear_idle_lease();
+                } else {
+                    self.fail(&error.to_string());
+                }
                 let _ = reply.send(Err(error.into()));
             }
         }
@@ -1599,6 +1611,11 @@ impl TodaySessionActor {
     async fn emit_batch(&mut self) {
         self.coalesce_start = None;
         self.coalesce_deadline = None;
+        self.update_routes(|routes, _| {
+            if let Some(active) = routes.turns.get_mut(&self.id) {
+                active.awaiting_tools = true;
+            }
+        });
         self.backfill_deadline = None;
         let batch = std::mem::take(&mut self.queued_calls);
         let calls: Vec<_> = batch.iter().map(|pending| pending.call.clone()).collect();
@@ -2022,6 +2039,7 @@ impl TodaySessionActor {
         }
         self.backfill_deadline = None;
         self.state = ActorState::CompletedIdle;
+        self.release_active_route();
         self.idle_deadline = after(self.config.session_idle_ttl_ms);
         self.register_idle_lease();
         let recovery = turn.recovery.borrow().clone();
@@ -2088,7 +2106,14 @@ impl TodaySessionActor {
     }
 
     fn fail(&mut self, message: &str) {
+        tracing::warn!(
+            actor_id = %self.id,
+            state = ?self.state,
+            error = %redact_text(message),
+            "Today session failed"
+        );
         self.state = ActorState::Failed;
+        self.release_active_route();
         self.clear_idle_lease();
         if let Some(turn) = self.turn.take() {
             let recovery = turn.recovery.borrow().clone();
@@ -2145,8 +2170,13 @@ impl TodaySessionActor {
             routes.idle_leases.remove(&self.id);
             routes.calls.retain(|_, actor| actor.id != self.id);
             routes.responses.retain(|_, actor| actor.id != self.id);
-            routes.sessions.retain(|_, actor| actor.id != self.id);
             routes.actors.remove(&self.id);
+            routes.active_sessions.retain(|_, ids| {
+                ids.remove(&self.id);
+                !ids.is_empty()
+            });
+            routes.selected_sessions.retain(|_, id| id != &self.id);
+            routes.sessions.retain(|_, actor| actor.id != self.id);
         }
     }
 
@@ -2233,12 +2263,22 @@ impl TodaySessionActor {
             .fold(0, u64::saturating_add);
     }
 
-    fn register_response(&self, response_id: &str, session_key: Option<String>) {
+    fn register_response(&self, response_id: &str) {
         self.update_routes(|routes, actor| {
             routes.responses.insert(response_id.into(), actor.clone());
             routes.known_responses.insert(response_id.into(), ());
-            if let Some(key) = session_key {
-                routes.sessions.entry(key).or_insert(actor);
+        });
+    }
+
+    fn release_active_route(&self) {
+        self.update_routes(|routes, _| {
+            if let Some(active) = routes.turns.remove(&self.id)
+                && let Some(ids) = routes.active_sessions.get_mut(&active.session_key)
+            {
+                ids.retain(|id| id != &self.id);
+                if ids.is_empty() {
+                    routes.active_sessions.remove(&active.session_key);
+                }
             }
         });
     }

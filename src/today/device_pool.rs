@@ -331,6 +331,13 @@ impl LeaseReservation {
             *verified_hash = None;
             return Ok(());
         }
+        if mapper.omitted_tools > 0 {
+            tracing::warn!(
+                advertised_tools = mapper.tools.len(),
+                omitted_tools = mapper.omitted_tools,
+                "Limiting the advertised Today tool catalog to the upstream cap"
+            );
+        }
         if verified_hash.as_deref() == Some(&mapper.tools_hash) {
             return Ok(());
         }

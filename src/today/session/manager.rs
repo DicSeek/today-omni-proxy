@@ -15,7 +15,10 @@ use tokio::{
 use uuid::Uuid;
 
 use crate::{
-    bridge::{NormalizedTurnRequest, history_fingerprint, media::IMAGES_REQUIRE_V1},
+    bridge::{
+        NormalizedTurnRequest, history_fingerprint,
+        media::{IMAGES_REQUIRE_V1, load_image, prepare_images},
+    },
     config::{GatewayConfig, MsgApiVersion},
     security::secret_store::StorageMode,
     today::{
@@ -24,6 +27,12 @@ use crate::{
         http_client::{HttpErrorKind, TodayHttpClient, TodayHttpError},
     },
 };
+
+pub(super) struct ActiveRoute {
+    pub(super) fingerprint: [u8; 32],
+    pub(super) session_key: String,
+    pub(super) awaiting_tools: bool,
+}
 
 use super::actor::TodaySessionActor;
 use super::{
@@ -100,6 +109,9 @@ pub(super) struct Routes {
     pub(super) idle_leases: HashMap<String, IdleLease>,
     pub(super) completed_tool_turns: LruCache<ToolIdempotencyKey, CachedTurnOutcome>,
     pub(super) known_responses: LruCache<String, ()>,
+    pub(super) turns: HashMap<String, ActiveRoute>,
+    pub(super) active_sessions: HashMap<String, HashSet<String>>,
+    pub(super) selected_sessions: HashMap<String, String>,
     pub(super) tasks: JoinSet<()>,
 }
 
@@ -113,6 +125,9 @@ impl Default for Routes {
             idle_leases: HashMap::new(),
             completed_tool_turns: LruCache::new(IDEMPOTENCY_CACHE_CAPACITY),
             known_responses: LruCache::new(KNOWN_RESPONSES_CAPACITY),
+            turns: HashMap::new(),
+            active_sessions: HashMap::new(),
+            selected_sessions: HashMap::new(),
             tasks: JoinSet::new(),
         }
     }
@@ -269,6 +284,13 @@ impl SessionManager {
         request: NormalizedTurnRequest,
         idempotency_key: Option<ToolIdempotencyKey>,
     ) -> Result<TurnSubscription, TurnDispatchError> {
+        tracing::debug!(
+            session_key = request.session_key.is_some(),
+            previous_response_id = request.previous_response_id.is_some(),
+            tool_outputs = request.tool_outputs.len(),
+            messages = request.messages.len(),
+            "Routing Today turn"
+        );
         if self.0.config.msg_api_version == MsgApiVersion::V3
             && request
                 .messages
@@ -280,6 +302,27 @@ impl SessionManager {
             );
         }
         let idempotency_key = idempotency_key.filter(|_| !request.tool_outputs.is_empty());
+        let mut request = request;
+        let request_fingerprint = request.can_fork().then(|| {
+            let turn_start = request
+                .messages
+                .iter()
+                .rposition(|message| {
+                    matches!(
+                        message.role.as_str(),
+                        "assistant" | "assistant tool call" | "tool result" | "tool error"
+                    )
+                })
+                .map_or(0, |index| index + 1);
+            (request.routing_fingerprint(), turn_start)
+        });
+        if let Some((_, turn_start)) = request_fingerprint {
+            let mut current_turn = request.messages.split_off(turn_start);
+            prepare_images(&mut current_turn, 0, load_image)
+                .await
+                .map_err(TurnDispatchError::InvalidImage)?;
+            request.messages.append(&mut current_turn);
+        }
         let actor = {
             let mut routes = self.0.routes.lock().unwrap();
             if *self.0.stop.borrow() {
@@ -287,7 +330,7 @@ impl SessionManager {
                     super::actor::actor_error("Today session manager is shutting down").into(),
                 );
             }
-            if !request.tool_outputs.is_empty() {
+            let actor = if !request.tool_outputs.is_empty() {
                 let mut actors = request.tool_outputs.iter().map(|output| {
                     routes.calls.get(&output.call_id).ok_or_else(|| {
                         super::actor::actor_error("tool output has no suspended Today call")
@@ -337,6 +380,76 @@ impl SessionManager {
                 } else {
                     return Err(super::actor::actor_error("unknown previous_response_id").into());
                 }
+            } else if let Some((fingerprint, _)) = request_fingerprint {
+                let session_key = request.session_key.as_ref().expect("forkable key");
+                let selected_id = routes.selected_sessions.get(session_key);
+                let current = selected_id
+                    .and_then(|id| routes.actors.get(id))
+                    .or_else(|| routes.sessions.get(session_key))
+                    .filter(|actor| !actor.sender.is_closed());
+                let awaiting_tools = request
+                    .session_key
+                    .as_ref()
+                    .and_then(|key| routes.active_sessions.get(key))
+                    .into_iter()
+                    .flatten()
+                    .find(|id| {
+                        routes
+                            .turns
+                            .get(*id)
+                            .is_some_and(|active| active.awaiting_tools)
+                    });
+                if awaiting_tools.is_some() {
+                    return Err(super::actor::actor_error(
+                        "Today session is busy or waiting for tool outputs",
+                    )
+                    .into());
+                }
+                let mut active_ids = request
+                    .session_key
+                    .as_ref()
+                    .and_then(|key| routes.active_sessions.get(key))
+                    .into_iter()
+                    .flatten();
+                let same_request = active_ids.find(|id| {
+                    routes
+                        .turns
+                        .get(*id)
+                        .is_some_and(|active| active.fingerprint == fingerprint)
+                });
+                let selected = same_request
+                    .and_then(|id| routes.actors.get(id))
+                    .or_else(|| current.filter(|actor| !routes.turns.contains_key(&actor.id)))
+                    .cloned();
+                let actor = if let Some(actor) = selected {
+                    actor
+                } else {
+                    tracing::info!(
+                        "Forking a distinct concurrent request onto an independent Today session"
+                    );
+                    self.spawn_actor(&mut routes, request.session_key.as_deref())
+                };
+                let session_key = request
+                    .session_key
+                    .clone()
+                    .expect("forkable request has key");
+                routes.turns.insert(
+                    actor.id.clone(),
+                    ActiveRoute {
+                        fingerprint,
+                        session_key: session_key.clone(),
+                        awaiting_tools: false,
+                    },
+                );
+                routes
+                    .active_sessions
+                    .entry(session_key.clone())
+                    .or_default()
+                    .insert(actor.id.clone());
+                routes
+                    .selected_sessions
+                    .insert(session_key.clone(), actor.id.clone());
+                actor
             } else if let Some(actor) = request
                 .session_key
                 .as_ref()
@@ -346,9 +459,14 @@ impl SessionManager {
                 actor.clone()
             } else {
                 self.spawn_actor(&mut routes, request.session_key.as_deref())
+            };
+            if let Some(key) = request.session_key.as_ref() {
+                routes.sessions.insert(key.clone(), actor.clone());
             }
+            actor
         };
         let (reply, response) = oneshot::channel();
+        tracing::debug!(actor_id = %actor.id, "Routed Today turn");
         actor
             .sender
             .send(Command::Turn {

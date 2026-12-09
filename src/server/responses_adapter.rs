@@ -106,6 +106,15 @@ async fn handle_request(
         has_compaction,
         ..Default::default()
     };
+    tracing::debug!(
+        session_key = request.session_key.is_some(),
+        previous_response_id = request.previous_response_id.is_some(),
+        tool_outputs = items
+            .iter()
+            .any(|item| matches!(item, InputItem::Output(_))),
+        input_items = items.len(),
+        "Responses request received"
+    );
     let mut observation =
         state
             .observability

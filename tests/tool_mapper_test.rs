@@ -16,6 +16,35 @@ fn tool(name: &str, kind: ToolKind, parameters: Value) -> NormalizedTool {
 }
 
 #[test]
+fn oversized_catalog_retains_workspace_essentials() {
+    let names = [
+        "apply_patch",
+        "exec_command",
+        "shell",
+        "shell_command",
+        "write_stdin",
+    ];
+    let mut tools: Vec<_> = names
+        .into_iter()
+        .map(|name| tool(name, ToolKind::Function, json!({})))
+        .collect();
+    tools.extend(
+        (0..300).map(|index| tool(&format!("tool_{index:03}"), ToolKind::Function, json!({}))),
+    );
+    let mapper = ToolMapper::new(&tools, &ToolChoiceSpec::Auto, false).unwrap();
+    assert_eq!(mapper.tools.len(), 256);
+    assert_eq!(mapper.omitted_tools, 49);
+    for name in names {
+        assert!(
+            mapper
+                .tools
+                .iter()
+                .any(|tool| { tool.capability_id == mapper.capability_id(name).unwrap() })
+        );
+    }
+}
+
+#[test]
 fn schema_is_cleaned_without_renaming_declared_properties() {
     let schema = json!({
         "$schema": "external", "$id": "external", "type": "array",

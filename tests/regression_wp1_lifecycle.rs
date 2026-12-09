@@ -11,6 +11,7 @@ use today_codex_gateway::bridge::{
     ActorTurnEvent, NormalizedMessage, NormalizedTool, NormalizedTurnRequest, ToolKind,
     ToolOutputItem,
 };
+use today_codex_gateway::server::{GatewayState, start_test_server};
 
 fn tool_request(tools: bool) -> NormalizedTurnRequest {
     NormalizedTurnRequest {
@@ -40,6 +41,225 @@ fn tool_request(tools: bool) -> NormalizedTurnRequest {
         },
         ..Default::default()
     }
+}
+
+#[tokio::test]
+async fn distinct_concurrent_full_history_requests_fork_without_sharing_state() {
+    let dir = tempfile::tempdir().unwrap();
+    let mock = MockToday::start(Faults {
+        hold_responses: true,
+        ..Faults::default()
+    })
+    .await;
+    let manager = mock.manager(&mock.config(dir.path()));
+    MockToday::add_account(&manager, "concurrent-history", 3_600);
+    let request = |content| NormalizedTurnRequest {
+        session_key: Some("shared-dsh-session".into()),
+        messages: vec![NormalizedMessage::new("user", content)],
+        ..Default::default()
+    };
+
+    let first = manager.dispatch_turn(request("first task")).await.unwrap();
+    let second = manager
+        .dispatch_turn(request("background task"))
+        .await
+        .unwrap();
+    assert_ne!(first.response_id, second.response_id);
+    let third = manager.dispatch_turn(request("third task")).await.unwrap();
+    assert_eq!(manager.session_count(), 3);
+
+    let duplicate = match manager.dispatch_turn(request("background task")).await {
+        Err(error) => error,
+        Ok(_) => panic!("an identical in-flight request must not execute twice"),
+    };
+    assert_eq!(
+        duplicate.to_string(),
+        "Today session is busy or waiting for tool outputs"
+    );
+    let duplicate_first = match manager.dispatch_turn(request("first task")).await {
+        Err(error) => error,
+        Ok(_) => panic!("switching session branches must not bypass in-flight deduplication"),
+    };
+    assert_eq!(
+        duplicate_first.to_string(),
+        "Today session is busy or waiting for tool outputs"
+    );
+
+    let mut followup = request("follow up on the first task");
+    followup.previous_response_id = Some(first.response_id.clone());
+    let rejected = match manager.dispatch_turn(followup).await {
+        Err(error) => error,
+        Ok(_) => panic!("a response must not redirect away from its running branch"),
+    };
+    assert_eq!(
+        rejected.to_string(),
+        "Today session is busy or waiting for tool outputs"
+    );
+
+    drop(first);
+    drop(second);
+    drop(third);
+    manager.shutdown().await;
+    let audit = mock.audit();
+    assert_eq!(audit.requests.len(), 3);
+    assert!(
+        audit
+            .requests
+            .iter()
+            .all(|request| request.payload["target"]["type"] == "new_task")
+    );
+}
+
+#[tokio::test]
+async fn waiting_for_tools_still_rejects_a_new_user_turn() {
+    let dir = tempfile::tempdir().unwrap();
+    let mock = MockToday::start(Faults {
+        scenario: Scenario::ToolLoop,
+        ..Faults::default()
+    })
+    .await;
+    let manager = mock.manager(&mock.config(dir.path()));
+    MockToday::add_account(&manager, "suspended-turn", 3_600);
+    let mut turn = manager
+        .dispatch_turn(NormalizedTurnRequest {
+            session_key: Some("suspended-dsh-session".into()),
+            ..tool_request(true)
+        })
+        .await
+        .unwrap();
+    while let Some(event) = turn.events.recv().await {
+        if matches!(event, ActorTurnEvent::ToolCalls(_)) {
+            break;
+        }
+    }
+
+    let rejected = match manager
+        .dispatch_turn(NormalizedTurnRequest {
+            session_key: Some("suspended-dsh-session".into()),
+            messages: vec![NormalizedMessage::new(
+                "user",
+                "new turn before tool output",
+            )],
+            ..tool_request(true)
+        })
+        .await
+    {
+        Err(error) => error,
+        Ok(_) => panic!("a suspended session must wait for its tool results"),
+    };
+    assert_eq!(
+        rejected.to_string(),
+        "Today session is busy or waiting for tool outputs"
+    );
+    drop(turn);
+    manager.shutdown().await;
+}
+
+#[tokio::test]
+async fn dsh_parallel_responses_keep_the_latest_branch_when_an_old_turn_finishes_late() {
+    let mock = MockToday::start(Faults {
+        hold_responses: true,
+        ..Faults::default()
+    })
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = mock.config(dir.path());
+    config.turn_timeout_ms = 15_000;
+    let manager = mock.manager(&config);
+    MockToday::add_account(&manager, "dsh-http", 3_600);
+    MockToday::add_account(&manager, "dsh-http-second", 3_600);
+    let server = start_test_server(GatewayState::new(config, manager.clone()))
+        .await
+        .unwrap();
+    let client = reqwest::Client::new();
+    let url = format!("http://{}/v1/responses", server.address);
+    let request = |content| {
+        json!({
+            "model": "glm-5.3",
+            "input": content,
+            "prompt_cache_key": "dsh-parallel",
+            "stream": false,
+        })
+    };
+    let first = tokio::spawn({
+        let client = client.clone();
+        let url = url.clone();
+        async move {
+            client
+                .post(url)
+                .json(&request("first DSH task"))
+                .send()
+                .await
+                .unwrap()
+        }
+    });
+    wait_until(|| mock.audit().requests.len() == 1).await;
+    let second = tokio::spawn({
+        let client = client.clone();
+        let url = url.clone();
+        async move {
+            client
+                .post(url)
+                .json(&request("second DSH task"))
+                .send()
+                .await
+                .unwrap()
+        }
+    });
+    wait_until(|| mock.audit().requests.len() == 2).await;
+    assert_eq!(manager.session_count(), 2);
+
+    let latest_conversation_id = mock.held_conversation_id(1);
+    mock.release_held_response(1);
+    let second = second.await.unwrap();
+    assert_eq!(second.status(), 200);
+    mock.release_held_response(0);
+    assert_eq!(first.await.unwrap().status(), 200);
+
+    let followup = tokio::spawn(async move {
+        client
+            .post(url)
+            .json(&request("follow-up on latest DSH task"))
+            .send()
+            .await
+            .unwrap()
+    });
+    wait_until(|| mock.audit().requests.len() == 3).await;
+    let audit = mock.audit();
+    assert_eq!(
+        audit.requests[2].payload["conversationId"],
+        latest_conversation_id
+    );
+    assert!(audit.requests[2].payload.get("target").is_none());
+    mock.release_held_response(2);
+    assert_eq!(followup.await.unwrap().status(), 200);
+    server.shutdown().await.unwrap();
+    manager.shutdown().await;
+}
+
+#[tokio::test]
+async fn completed_branches_release_their_active_routes() {
+    let dir = tempfile::tempdir().unwrap();
+    let mock = MockToday::start(Faults::default()).await;
+    let manager = mock.manager(&mock.config(dir.path()));
+    MockToday::add_account(&manager, "completed-branches", 3_600);
+    let request = |content| NormalizedTurnRequest {
+        session_key: Some("completed-dsh-session".into()),
+        messages: vec![NormalizedMessage::new("user", content)],
+        ..Default::default()
+    };
+
+    for content in ["first", "second", "third"] {
+        let mut turn = manager.dispatch_turn(request(content)).await.unwrap();
+        while let Some(event) = turn.events.recv().await {
+            if matches!(event, ActorTurnEvent::Completed { .. }) {
+                break;
+            }
+        }
+    }
+    assert_eq!(manager.session_count(), 1);
+    assert_eq!(mock.audit().requests.len(), 3);
+    manager.shutdown().await;
 }
 
 #[tokio::test]

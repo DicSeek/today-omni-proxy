@@ -258,6 +258,17 @@ impl From<TodayHttpError> for ApiError {
                 )
             }
             HttpErrorKind::HttpStatus
+                if error.status == Some(StatusCode::BAD_REQUEST)
+                    && error.to_string().starts_with("synchronize connector tools") =>
+            {
+                Self::new(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_request_error",
+                    "tool_catalog_rejected",
+                    "[TGW-TOOLS-400] 上游拒绝当前工具目录。请减少客户端启用的工具数量后重试。",
+                )
+            }
+            HttpErrorKind::HttpStatus
                 if error.status == Some(StatusCode::FORBIDDEN)
                     || error.status.is_some_and(|status| status.as_u16() == 451)
                     || error.enforcement =>

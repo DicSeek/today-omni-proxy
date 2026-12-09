@@ -58,6 +58,7 @@ pub struct Faults {
     pub ws_blackhole_after_hello: bool,
     pub scenario: Scenario,
     pub message_delay_ms: u64,
+    pub hold_responses: bool,
     pub exchange_delay_ms: Option<u64>,
     pub tools_delay_ms: Option<u64>,
     pub tools_failure_status: Option<StatusCode>,
@@ -109,6 +110,7 @@ pub struct Audit {
     pub uploaded_before_rebuilt: bool,
 }
 
+#[derive(Clone)]
 struct Run {
     conversation_id: String,
     client_message_id: String,
@@ -154,6 +156,7 @@ struct ServerData {
     tickets: HashMap<String, String>,
     connected: HashMap<String, mpsc::UnboundedSender<ServerFrame>>,
     runs: HashMap<String, Run>,
+    held_runs: Vec<(String, Run)>,
     histories: HashMap<String, Vec<Value>>,
     serial: usize,
 }
@@ -244,6 +247,19 @@ impl MockToday {
             upstream_jitter_ms: 0,
             ..GatewayConfig::default()
         }
+    }
+
+    pub fn release_held_response(&self, index: usize) {
+        let data = self.state.data.lock().unwrap();
+        let (device, run) = data.held_runs[index].clone();
+        finish(&data, &device, &run, "Done.");
+    }
+
+    pub fn held_conversation_id(&self, index: usize) -> String {
+        self.state.data.lock().unwrap().held_runs[index]
+            .1
+            .conversation_id
+            .clone()
     }
 
     pub fn address(&self) -> std::net::SocketAddr {
@@ -778,7 +794,13 @@ async fn post_message(
             scope["error"] = json!({"message": "raw-private-error-fixture"});
             data.event(&device, "chat.run_failed.v2", scope);
         }
-        _ => finish(&data, &device, &run, "Done."),
+        _ => {
+            if !state.faults.hold_responses {
+                finish(&data, &device, &run, "Done.")
+            } else {
+                data.held_runs.push((device.clone(), run.clone()));
+            }
+        }
     }
     data.runs.insert(device, run);
     (

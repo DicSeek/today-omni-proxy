@@ -246,6 +246,42 @@ async fn tool_sync_rejection_preserves_status_without_trying_another_account() {
 }
 
 #[tokio::test]
+async fn oversized_tool_catalog_advertises_the_upstream_limit() {
+    let gateway = Gateway::start(Scenario::Simple).await;
+    let tools: Vec<_> = (0..300)
+        .map(|index| {
+            json!({
+                "type": "function",
+                "name": format!("tool_{index:03}"),
+                "description": "fixture tool",
+                "parameters": {"type": "object", "properties": {}},
+            })
+        })
+        .collect();
+    let response = gateway
+        .client
+        .post(gateway.url("/v1/responses"))
+        .json(&json!({"input": "hello", "tools": tools, "stream": false}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let audit = gateway.mock.audit();
+    let catalogs: Vec<_> = audit.tool_catalogs.values().flatten().collect();
+    assert_eq!(catalogs.len(), 1);
+    assert_eq!(catalogs[0]["tools"].as_array().unwrap().len(), 256);
+    assert_eq!(
+        catalogs[0]["connectorSnapshot"]["connectors"]
+            .as_array()
+            .unwrap()
+            .len(),
+        256
+    );
+    assert_eq!(audit.requests.len(), 1);
+    gateway.server.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn challenge_in_successful_http_response_quarantines_account_and_stops_other_accounts() {
     let mock = MockToday::start(Faults {
         pricing_override: Some(serde_json::json!({"error": {"code": "CAPTCHA_REQUIRED", "message": "complete challenge"}})),

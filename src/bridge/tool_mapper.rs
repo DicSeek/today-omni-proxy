@@ -9,6 +9,7 @@ use super::types::{NormalizedTool, ToolCallItem, ToolChoiceSpec, ToolKind, ToolR
 pub const DESCRIPTION_PREFIX: &str = "[Local Codex Workspace Tool] ";
 const NAMESPACE: &str = "codex__";
 const MAX_SCHEMA_DEPTH: usize = 20;
+pub const MAX_UPSTREAM_TOOLS: usize = 256;
 
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -27,6 +28,7 @@ pub struct ToolMapper {
     pub tools: Vec<TodayTool>,
     pub tools_hash: String,
     pub allow_cloud_web_search: bool,
+    pub omitted_tools: usize,
     names: BTreeMap<(Option<String>, String), String>,
     originals: BTreeMap<String, (String, Option<String>, ToolKind)>,
 }
@@ -123,6 +125,19 @@ impl ToolMapper {
             return Err(ToolMapError::UnknownTool);
         }
         mapped.sort_by(|a, b| a.capability_id.cmp(&b.capability_id));
+        if mapped.len() > MAX_UPSTREAM_TOOLS {
+            mapped.sort_by_key(|tool| {
+                (
+                    !matches!(
+                        tool.capability_id.as_str(),
+                        "codex__apply_patch" | "codex__exec_command" | "codex__write_stdin"
+                    ),
+                    tool.capability_id.clone(),
+                )
+            });
+        }
+        let omitted_tools = mapped.len().saturating_sub(MAX_UPSTREAM_TOOLS);
+        mapped.truncate(MAX_UPSTREAM_TOOLS);
         let document = json!({"tools": mapped, "allowCloudWebSearch": allow_cloud_web_search});
         let tools_hash = hex::encode(Sha256::digest(
             canonicalize(document).to_string().as_bytes(),
@@ -131,6 +146,7 @@ impl ToolMapper {
             tools: mapped,
             tools_hash,
             allow_cloud_web_search,
+            omitted_tools,
             names,
             originals,
         })
