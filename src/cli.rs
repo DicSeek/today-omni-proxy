@@ -719,6 +719,7 @@ async fn serve_gateway(
             .insert("data_dir".into(), ConfigSource::Cli);
     }
     config.validate()?;
+    #[cfg(windows)]
     let instance_lock = match acquire_instance_lock(&config.data_dir)? {
         InstanceAcquisition::Acquired(lock) => lock,
         InstanceAcquisition::AlreadyRunning(info_path) => {
@@ -727,6 +728,8 @@ async fn serve_gateway(
             return Ok(());
         }
     };
+    #[cfg(not(windows))]
+    let InstanceAcquisition::Acquired(instance_lock) = acquire_instance_lock(&config.data_dir)?;
     let sessions = SessionManager::open(config.clone(), StorageMode::Auto)?;
     let state = GatewayState::new(config.clone(), sessions);
     let listener = bind_listener(&config).await?;
