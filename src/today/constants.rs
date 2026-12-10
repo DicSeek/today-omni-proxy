@@ -1,4 +1,4 @@
-use reqwest::header::{HeaderMap, HeaderValue};
+use reqwest::header::HeaderMap;
 
 // Protocol provenance:
 // - These paths are the gateway's current client contract; the mock upstream in
@@ -59,37 +59,19 @@ pub fn normalize_model_id(model: &str) -> String {
     }
 }
 
+/// Header block for one upstream call.
+///
+/// The identity-dependent part lives in the stealth layer: which persona answers depends
+/// on the device the call is made *for*, so a request never borrows another slot's client
+/// shape. Platform and version still come from the gateway config, which keeps the
+/// registration payload, every REST call and the WebSocket handshake byte-identical on
+/// those two fields.
 pub fn request_headers(
     config: &crate::config::GatewayConfig,
     jwt: Option<&str>,
     device_id: Option<&str>,
 ) -> Result<HeaderMap, reqwest::header::InvalidHeaderValue> {
-    let mut headers = HeaderMap::new();
-    headers.insert("accept", HeaderValue::from_static("application/json"));
-    headers.insert(
-        "x-client-capabilities",
-        HeaderValue::from_static(CLIENT_CAPABILITIES),
-    );
-    headers.insert("x-app-version", HeaderValue::from_str(&config.app_version)?);
-    headers.insert(
-        "x-client-platform",
-        HeaderValue::from_static(std::env::consts::OS),
-    );
-    headers.insert(
-        "user-agent",
-        HeaderValue::from_str(config.user_agent.as_deref().unwrap_or(&format!(
-            "today-codex-gateway/{} ({})",
-            config.app_version,
-            std::env::consts::OS
-        )))?,
-    );
-    if let Some(jwt) = jwt {
-        let mut value = HeaderValue::from_str(&format!("Bearer {jwt}"))?;
-        value.set_sensitive(true);
-        headers.insert("authorization", value);
-    }
-    if let Some(device_id) = device_id {
-        headers.insert("x-device-id", HeaderValue::from_str(device_id)?);
-    }
-    Ok(headers)
+    let stealth = super::stealth::global();
+    let persona = stealth.persona_for_device(device_id);
+    stealth.headers(config, &persona, jwt, device_id)
 }

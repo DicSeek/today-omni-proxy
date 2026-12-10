@@ -1,5 +1,18 @@
 # 更新日志
 
+## 未发布
+
+### 设备身份与传输指纹（Stealth Layer）
+
+- 新增 `src/today/stealth/`：设备身份按 `(account, slot)` 确定性派生（机器 ID、设备名、UA 家族、请求头形状与顺序），同一账户不同槽位、不同账户之间不再共享一套指纹。
+- 注册 payload、REST 请求头与 WebSocket 握手头改为同源生成，`platform` / `version` / `clientType` 三处恒等；不再出现 `today-codex-gateway/…` 的默认 UA。
+- 请求节律改为分布抽样（打字、思考、停顿），只作用于消息发送与附件上传两类请求，控制面请求不受影响；WebSocket 心跳不再固定为标称间隔。
+- 新增身份姿态跟踪：429 / 403 / 人机验证 / 401 / 5xx 分别映射为速率、挑战、封禁、凭据过期与传输信号，被降级的身份在 sticky 窗口内保留而不轮换。
+- 传输面新增可选的 TLS 指纹配置（TLS 1.3 套件与密钥交换组顺序、ALPN、版本集），失败可单独回退。
+- 传输剖面按账号派生：同一账号的连接复用同一套 TLS 套件顺序，不同账号不再共享一张 JA3。
+- 会话进度上报间隔随设备身份抖动，同一账号的多个槽位不会齐步上报。
+- 全部行为由 `STEALTH_*` 环境变量控制，不进入 `config.toml`；回退开关互相独立，`STEALTH_ENABLED=0` 完整恢复回退前的请求头、设备命名与连接面（`t8` 逐项对比验证）。见 [docs/configuration.md](docs/configuration.md) 与 [docs/stealth-layer-design.md](docs/stealth-layer-design.md) §15。
+
 ## v1.1.3 — 2026-12-09
 
 为 DSH 做了专门适配，修复同一 `session_id` / `prompt_cache_key` 的并发请求触发 `409 session_busy`，以及大量工具声明被上游拒绝后笼统返回 502 的问题。

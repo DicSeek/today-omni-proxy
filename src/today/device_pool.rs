@@ -6,7 +6,6 @@ use std::{
 use chrono::{SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use sha2::{Digest, Sha256};
 use tokio::sync::{Mutex as AsyncMutex, Notify, futures::Notified, oneshot};
 
 use crate::{
@@ -19,6 +18,7 @@ use super::{
     account_pool::storage_error,
     background_tasks::BackgroundTasks,
     http_client::{DeviceRegistration, HttpErrorKind, TodayHttpClient, TodayHttpError},
+    stealth,
 };
 
 const REGISTRATION_VERSION: u8 = 1;
@@ -234,10 +234,31 @@ impl DevicePool {
             }),
             device_id: id.unwrap_or_default(),
         };
-        if lease.device_id.is_empty() || registration_version < REGISTRATION_VERSION {
-            let digest = hex::encode(Sha256::digest(format!("{account_id}\0{index}").as_bytes()));
-            let registration = DeviceRegistration::connector(format!("codex-{}", &digest[..32]));
+        // The persona belongs to the slot, not to the process: every slot of every
+        // account registers a distinct machine id, name and user-agent, and the same slot
+        // reproduces them byte for byte after a restart.
+        let stealth = stealth::global();
+        let persona = stealth.persona_for_slot(account_id, index);
+        stealth.bind_device(&lease.device_id, persona.clone());
+        // A version bump re-registers the slot; inside a sticky window that would replace a
+        // device the upstream has just pushed back on, which is exactly the rotation the
+        // sentinel forbids. Keep the registered device and let the upgrade wait.
+        let sticky = !stealth.rotation_allowed(account_id);
+        let re_register = lease.device_id.is_empty() || registration_version < REGISTRATION_VERSION;
+        if re_register && (!sticky || lease.device_id.is_empty()) {
+            let registration = if stealth.enabled() {
+                DeviceRegistration::from_persona(
+                    &persona,
+                    stealth.config().os,
+                    &stealth.config().app_version,
+                )
+            } else {
+                use sha2::Digest;
+                let digest = sha2::Sha256::digest(format!("{account_id}\0{index}").as_bytes());
+                DeviceRegistration::legacy(format!("codex-{}", &hex::encode(digest)[..32]))
+            };
             let id = self.0.http.register_device(jwt, &registration).await?;
+            stealth.bind_device(&id, persona.clone());
             lease.reservation.update_slots(|slots| {
                 if slots.iter().enumerate().any(|(position, slot)| {
                     position != index && slot.id.as_deref() == Some(id.as_str())

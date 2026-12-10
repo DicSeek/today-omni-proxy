@@ -33,6 +33,7 @@ use crate::{
         account_pool::AccountPool,
         device_pool::{DeviceLease, DevicePool},
         http_client::{HttpErrorKind, MessagePart, SendMessage, TodayHttpClient, TodayHttpError},
+        stealth,
         ws_client::{
             EventScope, InvocationRequest, MessageUpdate, TodayWsClient, WsEvent, parse_usage,
         },
@@ -1649,7 +1650,7 @@ impl TodaySessionActor {
                 self.mark_rebuilding();
             } else {
                 self.state = ActorState::SuspendedWaitingTools;
-                self.progress_deadline = Some(after(self.config.progress_interval_ms));
+                self.progress_deadline = Some(self.next_progress_deadline());
             }
             self.batch_needs_rebuild = false;
             self.idle_deadline = after(self.config.session_idle_ttl_ms);
@@ -1688,7 +1689,22 @@ impl TodaySessionActor {
                 return;
             }
         }
-        self.progress_deadline = Some(after(self.config.progress_interval_ms));
+        self.progress_deadline = Some(self.next_progress_deadline());
+    }
+
+    /// The keep-alive that tells the upstream a tool is still running, drawn per device.
+    ///
+    /// The nominal interval survives as the mean; the gap does not repeat, so several
+    /// sessions of one account never tick in lockstep.
+    fn next_progress_deadline(&self) -> Instant {
+        let nominal = Duration::from_millis(self.config.progress_interval_ms);
+        let identity = self
+            .binding
+            .as_ref()
+            .map(|lease| format!("dev:{}", lease.device_id()))
+            .unwrap_or_else(|| "process".to_owned());
+        let jittered = stealth::global().progress(&identity, nominal);
+        after(u64::try_from(jittered.as_millis()).unwrap_or(u64::MAX))
     }
 
     fn mark_rebuilding(&mut self) {

@@ -18,6 +18,7 @@ use crate::{
 };
 
 use super::constants;
+use super::stealth::{ClientOs, DevicePersona};
 
 pub(crate) const LOCAL_TPM_LIMIT_EXCEEDED_PREFIX: &str =
     "local upstream TPM limit exceeded by single request";
@@ -182,6 +183,20 @@ pub(crate) fn build_client_with_jar(
     proxy: Option<&str>,
     jar: Arc<reqwest::cookie::Jar>,
 ) -> Result<Client, TodayHttpError> {
+    build_client_for_identity(config, proxy, jar, proxy.unwrap_or("process"))
+}
+
+/// Builds one client for one identity.
+///
+/// The identity selects the transport profile, so two accounts issuing the same request
+/// body do not present the same TLS and HTTP/2 shape. The client is cached per account
+/// upstream, which keeps the profile stable for the life of that account.
+pub(crate) fn build_client_for_identity(
+    config: &GatewayConfig,
+    proxy: Option<&str>,
+    jar: Arc<reqwest::cookie::Jar>,
+    identity: &str,
+) -> Result<Client, TodayHttpError> {
     config
         .validate()
         .map_err(|error| TodayHttpError::new(HttpErrorKind::Configuration, &error.to_string()))?;
@@ -198,6 +213,16 @@ pub(crate) fn build_client_with_jar(
             TodayHttpError::new(HttpErrorKind::Configuration, "invalid upstream proxy")
         })?);
     }
+    let stealth = super::stealth::global();
+    if stealth.enabled() {
+        builder = super::stealth::wire::apply(stealth.wire(), builder, stealth.wire_roll(identity))
+            .map_err(|_| {
+                TodayHttpError::new(
+                    HttpErrorKind::Configuration,
+                    "cannot initialize the TLS fingerprint profile",
+                )
+            })?;
+    }
     builder.build().map_err(|_| {
         TodayHttpError::new(
             HttpErrorKind::Configuration,
@@ -206,22 +231,48 @@ pub(crate) fn build_client_with_jar(
     })
 }
 
+/// Payload size the rhythm is drawn for when the caller cannot state one.
+///
+/// The gate admits a request before its body is serialized, so the layer uses the size of
+/// a typical turn instead of pretending to know the exact one.
+const ADMISSION_PAYLOAD_HINT: usize = 512;
+
+/// Operations whose body a person typed, and only those inherit a human gap.
+fn paced_payload(operation: &str) -> bool {
+    matches!(operation, "send message" | "upload chat attachment")
+}
+
 pub(crate) async fn send_with_secrets(
     request: RequestBuilder,
     operation: &str,
     control: &Arc<RequestControl>,
     secrets: &[&str],
 ) -> Result<Response, TodayHttpError> {
-    let permit = control.acquire().await?;
+    // The JWT in the secret list is the only account anchor this layer has; the governor
+    // already maps it to an account for client and cookie routing.
+    let identity = secrets
+        .first()
+        .copied()
+        .and_then(|secret| control.account_for_jwt(secret));
+    // A message a person types carries the rhythm; connector machinery does not.
+    let permit = if paced_payload(operation) {
+        control
+            .acquire_paced(identity.as_deref(), ADMISSION_PAYLOAD_HINT)
+            .await?
+    } else {
+        control.acquire().await?
+    };
     let result = request.send().await;
     let retry_after = result
         .as_ref()
         .ok()
         .and_then(|response| TodayHttpError::from_response(operation, response).retry_after);
     control
-        .observe(
+        .record(
+            identity.as_deref(),
             result.as_ref().map(|r| r.status()).map_err(|_| ()),
             retry_after,
+            false,
         )
         .await;
     let mut response = result.map_err(|error| {
@@ -238,7 +289,12 @@ pub(crate) async fn send_with_secrets(
                 .await;
         if error.enforcement {
             control
-                .observe(Ok(StatusCode::FORBIDDEN), error.retry_after)
+                .record(
+                    identity.as_deref(),
+                    Ok(StatusCode::FORBIDDEN),
+                    error.retry_after,
+                    true,
+                )
                 .await;
         }
         return Err(error);
@@ -262,7 +318,9 @@ pub(crate) async fn send_with_secrets(
         false
     };
     if enforcement {
-        control.observe(Ok(StatusCode::FORBIDDEN), None).await;
+        control
+            .record(identity.as_deref(), Ok(StatusCode::FORBIDDEN), None, true)
+            .await;
         let mut error = TodayHttpError::new(
             HttpErrorKind::HttpStatus,
             "Today requires account verification or has restricted this account",
@@ -350,7 +408,30 @@ pub struct DeviceRegistration {
 }
 
 impl DeviceRegistration {
-    pub fn connector(client_machine_id: String) -> Self {
+    /// Registers the persona of one account slot.
+    ///
+    /// Name and machine id come from the persona, so a slot keeps the same identity across
+    /// restarts; platform and client type come from the process OS, so registration, REST
+    /// headers and the WebSocket handshake cannot disagree on them.
+    pub fn from_persona(persona: &DevicePersona, os: ClientOs, app_version: &str) -> Self {
+        Self {
+            name: persona.device_name.clone(),
+            client_platform: os.as_str(),
+            client_type: os.client_type(),
+            platform: os.as_str(),
+            version: app_version.to_owned(),
+            notification_enabled: false,
+            client_machine_id: persona.machine_id.clone(),
+        }
+    }
+
+    /// The registration payload this gateway sent before personas existed.
+    ///
+    /// Rollback has to restore the identity the upstream already knows, not merely stop
+    /// deriving a new one: the machine id keeps its old shape and the display name keeps
+    /// its bracketed suffix.
+    pub fn legacy(client_machine_id: String) -> Self {
+        let os = std::env::consts::OS;
         let suffix: String = client_machine_id
             .chars()
             .rev()
@@ -361,9 +442,9 @@ impl DeviceRegistration {
             .collect();
         Self {
             name: format!("Codex Workspace Connector [{suffix}]"),
-            client_platform: std::env::consts::OS,
-            client_type: format!("{}-connector", std::env::consts::OS),
-            platform: std::env::consts::OS,
+            client_platform: os,
+            client_type: format!("{os}-connector"),
+            platform: os,
             version: GatewayConfig::default().app_version,
             notification_enabled: false,
             client_machine_id,
@@ -429,6 +510,15 @@ impl TodayHttpClient {
             msg_api_version: config.msg_api_version,
             output_token_reserve: config.upstream_output_token_reserve,
         })
+    }
+
+    /// The identity profile this client speaks with: one process, one machine.
+    ///
+    /// The layer is process-wide on purpose. Every client this process builds -- every
+    /// account, every proxy -- presents the same OS, locale and clock, because they would
+    /// all be the same host upstream as well.
+    pub fn stealth(&self) -> &'static super::stealth::StealthLayer {
+        super::stealth::global()
     }
 
     pub(crate) fn circuit_breaker_remaining(&self) -> Option<Duration> {
@@ -1327,17 +1417,35 @@ mod tests {
 
         server.abort();
         let guard = captured.lock().unwrap();
+        // The identity layer decides the header set; this test only pins the parts every
+        // shape shares. The rest is checked against the persona the client actually used.
+        let persona = crate::today::stealth::global().persona_for_device(Some("dev-test"));
+        let minimal = persona.header_order == crate::today::stealth::persona::HeaderOrder::Minimal;
         assert!(
             guard
                 .v1_headers
                 .iter()
-                .any(|(k, v)| k == "accept" && v == "application/json")
+                .any(|(k, v)| k == "accept" && v.starts_with("application/json"))
         );
         assert!(
             guard
                 .v1_headers
                 .iter()
-                .any(|(k, v)| k == "x-client-capabilities" && v == constants::CLIENT_CAPABILITIES)
+                .any(|(k, v)| k == "x-client-platform" && v == std::env::consts::OS)
+        );
+        assert_eq!(
+            guard
+                .v1_headers
+                .iter()
+                .any(|(k, _)| k == "x-client-capabilities"),
+            !minimal,
+            "capabilities must follow the header shape"
+        );
+        assert!(
+            guard
+                .v1_headers
+                .iter()
+                .all(|(k, v)| k != "x-client-capabilities" || v == constants::CLIENT_CAPABILITIES)
         );
 
         let first_v1 = &guard.v1_bodies[0];

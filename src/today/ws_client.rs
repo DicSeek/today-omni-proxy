@@ -1,4 +1,4 @@
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 
 use futures_util::{Sink, SinkExt, StreamExt};
 use reqwest::Url;
@@ -8,10 +8,10 @@ use tokio::{
     net::TcpStream,
     sync::{mpsc, oneshot},
     task::JoinHandle,
-    time::{Instant, Interval},
+    time::Instant,
 };
 use tokio_tungstenite::{
-    client_async_tls_with_config, connect_async_with_config,
+    Connector, client_async_tls_with_config, connect_async_tls_with_config,
     tungstenite::{
         Error as WsError, Message, client::IntoClientRequest, protocol::WebSocketConfig,
     },
@@ -38,6 +38,23 @@ fn websocket_config() -> WebSocketConfig {
     WebSocketConfig::default()
         .max_message_size(Some(MAX_WS_FRAME_BYTES))
         .max_frame_size(Some(MAX_WS_FRAME_BYTES))
+}
+
+/// The TLS connector for one identity, or `None` when the wire profile is off.
+///
+/// The WebSocket is the longest-lived connection this process holds, so it has to carry
+/// the same transport profile as the REST client of the same identity. A per-account
+/// ClientHello on REST next to the default rustls one on the socket would be two
+/// machines for one account, which is the correlation the wire layer exists to remove.
+fn tls_connector(
+    layer: &super::stealth::StealthLayer,
+    identity: &str,
+) -> Result<Option<Connector>, TodayHttpError> {
+    let Some(profile) = layer.tls_config(identity) else {
+        return Ok(None);
+    };
+    let profile = profile.map_err(|_| ws_error("cannot initialize the TLS fingerprint profile"))?;
+    Ok(Some(Connector::Rustls(Arc::new(profile))))
 }
 
 pub struct InvocationRequest {
@@ -667,16 +684,52 @@ async fn send_receipt(
     Ok(())
 }
 
+/// Re-arms itself after every beat with a freshly jittered interval.
+///
+/// A fixed-period interval is the simplest tell an upstream can measure: a client that
+/// sends a heartbeat every exactly 30000 ms is a process, not a person's machine.
+struct HeartbeatClock {
+    identity: String,
+    nominal: Duration,
+    next: Instant,
+}
+
+impl HeartbeatClock {
+    fn new(identity: String, nominal: Duration) -> Self {
+        let gap = super::stealth::global().heartbeat(&identity, nominal);
+        Self {
+            identity,
+            nominal,
+            next: Instant::now() + gap,
+        }
+    }
+
+    #[cfg(test)]
+    fn at(identity: &str, nominal: Duration, next: Instant) -> Self {
+        Self {
+            identity: identity.to_owned(),
+            nominal,
+            next,
+        }
+    }
+
+    /// Cancel safe: the deadline only moves once the sleep has actually elapsed.
+    async fn tick(&mut self) {
+        tokio::time::sleep_until(self.next).await;
+        let gap = super::stealth::global().heartbeat(&self.identity, self.nominal);
+        self.next = Instant::now() + gap;
+    }
+}
+
 async fn ws_writer(
     mut sink: impl Sink<Message, Error = WsError> + Unpin,
     mut outgoing: mpsc::Receiver<Outgoing>,
     mut receipts: mpsc::Receiver<Value>,
     mut flushes: mpsc::Receiver<()>,
-    mut ticks: Interval,
+    mut clock: HeartbeatClock,
     heartbeat: Message,
     limit: Duration,
 ) {
-    ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         // Flush tungstenite's automatic Pong and prioritize liveness and tool traffic.
         tokio::select! {
@@ -685,7 +738,7 @@ async fn ws_writer(
                 if !tokio::time::timeout(limit, sink.flush())
                     .await.is_ok_and(|result| result.is_ok()) { return; }
             }
-            _ = ticks.tick() => {
+            _ = clock.tick() => {
                 if !tokio::time::timeout(limit, sink.send(Message::Ping(Vec::new().into())))
                     .await.is_ok_and(|result| result.is_ok()) { return; }
                 if !tokio::time::timeout(limit, sink.send(heartbeat.clone()))
@@ -734,13 +787,15 @@ impl TodayWsClient {
             .map_err(|_| ws_error("Today WebSocket handshake timed out"))?;
         if let Err(error) = &result {
             http.control
-                .observe(
+                .record(
+                    http.control.account_for_jwt(jwt).as_deref(),
                     if error.enforcement {
                         Ok(reqwest::StatusCode::FORBIDDEN)
                     } else {
                         error.status.ok_or(())
                     },
                     error.retry_after,
+                    error.enforcement,
                 )
                 .await;
         }
@@ -781,11 +836,20 @@ impl TodayWsClient {
         }
         let _permit = http.control.acquire().await?;
         let ws_config = websocket_config();
-        let connection = if let Some(proxy) = http.proxy_for_jwt(jwt) {
-            let stream = proxy_tunnel(&proxy, &url).await?;
-            client_async_tls_with_config(request, stream, Some(ws_config), None).await
+        // The transport profile follows the account, exactly as the REST client for the
+        // same JWT does; an unbound JWT falls back to the egress name that the shared
+        // process client uses, so both surfaces still agree on one identity.
+        let proxy = http.proxy_for_jwt(jwt);
+        let identity = http
+            .control
+            .account_for_jwt(jwt)
+            .unwrap_or_else(|| proxy.clone().unwrap_or_else(|| "process".to_owned()));
+        let connector = tls_connector(super::stealth::global(), &identity)?;
+        let connection = if let Some(proxy) = &proxy {
+            let stream = proxy_tunnel(proxy, &url).await?;
+            client_async_tls_with_config(request, stream, Some(ws_config), connector).await
         } else {
-            connect_async_with_config(request, Some(ws_config), false).await
+            connect_async_tls_with_config(request, Some(ws_config), false, connector).await
         };
         let connection = connection.map_err(|error| {
             let mut failure = ws_error("Today WebSocket connection failed");
@@ -869,7 +933,7 @@ impl TodayWsClient {
         let (send, outgoing) = mpsc::channel::<Outgoing>(32);
         let (flush, flushes) = mpsc::channel::<()>(1);
         let (sink, mut source) = socket.split();
-        let heartbeat = Duration::from_millis(config.heartbeat_interval_ms.max(1));
+        let nominal_heartbeat = Duration::from_millis(config.heartbeat_interval_ms.max(1));
         let limit = Duration::from_millis(config.ws_connect_timeout_ms);
         let read_idle = Duration::from_millis(
             config
@@ -880,15 +944,15 @@ impl TodayWsClient {
         );
         let heartbeat_frame =
             text_frame(&json!({"type": "device.heartbeat", "deviceId": device_id}));
+        let heartbeat_clock = HeartbeatClock::new(format!("dev:{device_id}"), nominal_heartbeat);
         let jwt_secret = jwt.to_owned();
         let task = tokio::spawn(async move {
-            let ticks = tokio::time::interval_at(Instant::now() + heartbeat, heartbeat);
             let writer = ws_writer(
                 sink,
                 outgoing,
                 receipts,
                 flushes,
-                ticks,
+                heartbeat_clock,
                 heartbeat_frame,
                 limit,
             );
@@ -1594,7 +1658,7 @@ mod tests {
             outgoing,
             receipts,
             flushes,
-            tokio::time::interval_at(Instant::now() - Duration::from_secs(1), period),
+            HeartbeatClock::at("test", period, Instant::now() - Duration::from_secs(1)),
             heartbeat.clone(),
             Duration::from_secs(2),
         ));
@@ -1645,7 +1709,7 @@ mod tests {
             outgoing,
             receipts,
             flushes,
-            tokio::time::interval_at(Instant::now() + period, period),
+            HeartbeatClock::at("test", period, Instant::now() + period),
             text_frame(&json!({"type": "device.heartbeat"})),
             Duration::from_secs(2),
         ));

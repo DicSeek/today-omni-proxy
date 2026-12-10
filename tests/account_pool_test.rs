@@ -475,11 +475,18 @@ async fn legacy_slots_get_unique_names_without_changing_machine_or_device_id() {
         audit.registrations[0]["clientMachineId"],
         audit.registrations[1]["clientMachineId"]
     );
-    assert!(
-        audit.registrations[1]["name"]
-            .as_str()
-            .unwrap()
-            .contains('[')
+    // The same identity, re-registered: the machine id above and the name the persona of
+    // this slot owns. Legacy names carried a bracketed suffix from the retired connector
+    // format; the identity layer names a device once, per slot, and keeps it.
+    let stealth = today_codex_gateway::today::stealth::global();
+    let persona = stealth.persona_for_slot("a", 0);
+    assert_eq!(
+        audit.registrations[1]["name"].as_str().unwrap(),
+        persona.device_name
+    );
+    assert_ne!(
+        persona.device_name,
+        stealth.persona_for_slot("a", 1).device_name
     );
 }
 

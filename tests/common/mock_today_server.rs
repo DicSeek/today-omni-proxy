@@ -195,8 +195,24 @@ pub struct MockToday {
     server: JoinHandle<()>,
 }
 
+/// Turns the human rhythm off for the mock harness, once per test binary.
+///
+/// The mock asserts on protocol only and gives a WebSocket handshake one second, while a
+/// drawn human gap is a real second or more. Pacing here would silently convert protocol
+/// assertions into timing assertions. The stealth tests that measure the distribution
+/// build their own layer instead of reading the environment, so they stay unaffected.
+pub fn quiet_rhythm() {
+    static QUIET: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+    QUIET.get_or_init(|| {
+        // SAFETY: called before any request of this binary runs, and the stealth layer
+        // reads the environment exactly once, when the process first touches it.
+        unsafe { std::env::set_var("STEALTH_PACE", "off") };
+    });
+}
+
 impl MockToday {
     pub async fn start(faults: Faults) -> Self {
+        quiet_rhythm();
         let state = MockState {
             data: Arc::default(),
             faults,

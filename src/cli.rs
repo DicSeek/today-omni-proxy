@@ -723,6 +723,10 @@ async fn serve_gateway(
             .insert("data_dir".into(), ConfigSource::Cli);
     }
     config.validate()?;
+    // Touch the identity layer before the listener opens: its one-line profile summary is
+    // logged at startup instead of at the first upstream request, so a bad STEALTH_OS or a
+    // stale version is visible now and not three hours into a session.
+    let _ = today_codex_gateway::today::stealth::global();
     #[cfg(windows)]
     let instance_lock = match acquire_instance_lock(&config.data_dir)? {
         InstanceAcquisition::Acquired(lock) => lock,

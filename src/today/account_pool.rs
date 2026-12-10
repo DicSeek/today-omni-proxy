@@ -23,6 +23,7 @@ use super::{
     background_tasks::BackgroundTasks,
     constants::{model_alias, normalize_model_id},
     http_client::{HttpErrorKind, PricingStatus, TodayHttpClient, TodayHttpError},
+    stealth::{self, Decision},
 };
 
 const REFRESH_MARGIN: TimeDelta = TimeDelta::minutes(10);
@@ -598,6 +599,10 @@ impl AccountPool {
                 }
             })
             .collect();
+        // A quarantined identity sorts last but is never dropped: pushing traffic through
+        // it re-burns it, while dropping it would let a single-account pool claim there is
+        // no account at all. The weighting below is untouched; this is one more tiebreak.
+        let stealth = stealth::global();
         accounts.sort_by(|a, b| {
             let priorities = |account: &AccountSnapshot| {
                 (
@@ -605,8 +610,15 @@ impl AccountPool {
                     account.active_model_id.as_deref() == Some(target.as_str()),
                 )
             };
+            let quarantined = |account: &AccountSnapshot| {
+                matches!(
+                    stealth.decision(&account.account_id),
+                    Decision::Reject { .. }
+                ) as u8
+            };
             priorities(b)
                 .cmp(&priorities(a))
+                .then_with(|| quarantined(a).cmp(&quarantined(b)))
                 .then_with(|| a.usage_progress.total_cmp(&b.usage_progress))
                 .then_with(|| a.account_id.cmp(&b.account_id))
         });
@@ -1100,7 +1112,37 @@ impl AccountPool {
             }
             _ => {}
         }
+        self.note_identity_advice(account_id);
         Ok(())
+    }
+
+    /// Asks the sentinel what this failure means for the account's identity and records
+    /// the answer in the log only.
+    ///
+    /// The pool's own weighting and cooldown arithmetic stay exactly as they were: the
+    /// sentinel answers a different question, namely whether rotating this identity would
+    /// look like evading the upstream, and whether the upstream is still asking for a
+    /// human on it. Acting on that answer is the caller's job, not a ranking change.
+    fn note_identity_advice(&self, account_id: &str) {
+        let stealth = stealth::global();
+        if let Decision::Reject {
+            posture,
+            retry_after,
+        } = stealth.decision(account_id)
+        {
+            tracing::warn!(
+                account_id,
+                posture = posture.as_str(),
+                retry_after_ms = retry_after.as_millis() as u64,
+                "identity is quarantined upstream; wait on it instead of issuing requests"
+            );
+        }
+        if !stealth.rotation_allowed(account_id) {
+            tracing::warn!(
+                account_id,
+                "identity is inside its sticky window; keep the registered device instead of rotating"
+            );
+        }
     }
 
     pub(crate) fn mark_auth_expired(

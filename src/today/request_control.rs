@@ -1,5 +1,6 @@
 //! One governor shared by all auth, API and WS clients in a gateway instance.
 use super::http_client::{HttpErrorKind, LOCAL_TPM_LIMIT_EXCEEDED_PREFIX, TodayHttpError};
+use super::stealth::{self, Decision, Posture, Signal};
 use crate::config::GatewayConfig;
 use reqwest::StatusCode;
 use std::{
@@ -114,7 +115,10 @@ impl RequestControl {
             .map(String::as_str)
             .or(config.upstream_proxy.as_deref());
         let jar = Arc::new(reqwest::cookie::Jar::default());
-        let client = super::http_client::build_client_with_jar(config, proxy, jar.clone())?;
+        // The account, not the proxy, selects the wire profile: two accounts sharing one
+        // egress still present two TLS identities, which is what the upstream correlates.
+        let client =
+            super::http_client::build_client_for_identity(config, proxy, jar.clone(), account)?;
         clients.insert(account.to_owned(), (client.clone(), jar));
         Ok(client)
     }
@@ -157,7 +161,34 @@ impl RequestControl {
         Ok(())
     }
 
+    /// Admission for one upstream request.
+    ///
+    /// Control-plane calls travel here: a ticket, a handshake or a registration is
+    /// connector machinery, not a message somebody typed, so it never inherits a typing
+    /// pause and never spends a connect budget waiting for one.
     pub(crate) async fn acquire(&self) -> Result<OwnedSemaphorePermit, TodayHttpError> {
+        // No payload: an unpaced admission never consults the rhythm.
+        self.admit(None, 0).await
+    }
+
+    /// Admission for a message a person would have written.
+    ///
+    /// The drawn rhythm is spacing between two sends of one identity: the first message of
+    /// a session goes out at once, and only a second message inside the gap waits for the
+    /// rest of it.
+    pub(crate) async fn acquire_paced(
+        &self,
+        identity: Option<&str>,
+        payload_bytes: usize,
+    ) -> Result<OwnedSemaphorePermit, TodayHttpError> {
+        self.admit(identity, payload_bytes).await
+    }
+
+    async fn admit(
+        &self,
+        identity: Option<&str>,
+        payload_bytes: usize,
+    ) -> Result<OwnedSemaphorePermit, TodayHttpError> {
         let permit = self.permits.clone().acquire_owned().await.map_err(|_| {
             TodayHttpError::new(
                 HttpErrorKind::Unavailable,
@@ -172,9 +203,25 @@ impl RequestControl {
             Self::check_circuit(&state)?;
             state.next_request.saturating_duration_since(Instant::now())
         };
-        let random = u128::from_le_bytes(*uuid::Uuid::new_v4().as_bytes());
-        let jitter = (random % (u128::from(self.jitter_ms) + 1)) as u64;
-        tokio::time::sleep(wait + Duration::from_millis(jitter)).await;
+        // Spacing, not a metronome. The admission interval already carries the configured
+        // request rate, so a drawn human gap is a floor next to it, not an addition on top:
+        // adjacent sends differ, while a busy gateway is not slowed to a crawl.
+        let stealth = stealth::global();
+        let (human, jitter) = match identity {
+            Some(identity) => (
+                stealth.wait_before_send(identity, payload_bytes),
+                Duration::ZERO,
+            ),
+            // With the layer switched off, keep the original uniform jitter so the rollback
+            // is the old behaviour rather than a new one.
+            None if !stealth.enabled() => {
+                let random = u128::from_le_bytes(*uuid::Uuid::new_v4().as_bytes());
+                let jitter = (random % (u128::from(self.jitter_ms) + 1)) as u64;
+                (Duration::ZERO, Duration::from_millis(jitter))
+            }
+            None => (Duration::ZERO, Duration::ZERO),
+        };
+        tokio::time::sleep(wait.max(human) + jitter).await;
         let mut state = self.state.lock().unwrap();
         Self::check_circuit(&state)?;
         if state.open_until.take().is_some() {
@@ -253,6 +300,23 @@ impl RequestControl {
         outcome: Result<StatusCode, ()>,
         retry_after: Option<Duration>,
     ) {
+        self.record(None, outcome, retry_after, false).await;
+    }
+
+    /// Records one upstream outcome against the shared circuit and, when the identity is
+    /// known, against that identity's trust ledger.
+    ///
+    /// The two ledgers answer different questions: the circuit asks "may this egress send
+    /// anything at all", the sentinel asks "may this account still act". Enforcement pages
+    /// are recorded as challenges rather than plain forbidden responses because the
+    /// upstream is asking for a human, not refusing a resource.
+    pub(crate) async fn record(
+        &self,
+        identity: Option<&str>,
+        outcome: Result<StatusCode, ()>,
+        retry_after: Option<Duration>,
+        enforcement: bool,
+    ) {
         let mut state = self.state.lock().unwrap();
         match outcome {
             Ok(
@@ -281,6 +345,40 @@ impl RequestControl {
             Err(()) => Self::failure(&mut state),
             Ok(status) if status.is_server_error() => Self::failure(&mut state),
             Ok(_) => state.failures = 0,
+        }
+        drop(state);
+        let Some(identity) = identity else {
+            return;
+        };
+        let signal = match outcome {
+            Ok(StatusCode::UNAUTHORIZED) => Signal::AuthExpired,
+            Ok(StatusCode::TOO_MANY_REQUESTS) => Signal::RateLimited,
+            Ok(StatusCode::FORBIDDEN | StatusCode::UNAVAILABLE_FOR_LEGAL_REASONS) => {
+                if enforcement {
+                    Signal::Challenge
+                } else {
+                    Signal::Forbidden
+                }
+            }
+            Ok(status) if status.is_server_error() => Signal::Transport,
+            Ok(_) => Signal::Ok,
+            Err(()) => Signal::Transport,
+        };
+        let layer = stealth::global();
+        let posture = layer.observe(identity, signal, retry_after);
+        if posture >= Posture::Throttled {
+            tracing::warn!(
+                identity,
+                posture = posture.as_str(),
+                "identity trust degraded: the scheduler must not rotate away from it"
+            );
+        }
+        if let Decision::Reject { retry_after, .. } = layer.decision(identity) {
+            tracing::warn!(
+                identity,
+                retry_after_ms = retry_after.as_millis() as u64,
+                "identity is quarantined; only waiting on the same identity is allowed"
+            );
         }
     }
 
@@ -534,5 +632,52 @@ mod tests {
             format!("{LOCAL_TPM_LIMIT_EXCEEDED_PREFIX}: estimated 21 tokens > UPSTREAM_TPM 20")
         );
         control.reserve_tokens(20).unwrap();
+    }
+
+    /// Section 14: a 403 pins the identity and holds the local circuit only for the
+    /// upstream's window. The same account is retryable afterwards — the gateway waits,
+    /// it does not die and it does not rotate to a fresh device.
+    #[tokio::test]
+    async fn a_forbidden_identity_is_pinned_and_still_retryable() {
+        let control = control(100_000);
+        let identity = format!("acct-{}", uuid::Uuid::new_v4());
+        control
+            .record(
+                Some(&identity),
+                Ok(StatusCode::FORBIDDEN),
+                Some(Duration::from_millis(250)),
+                false,
+            )
+            .await;
+
+        let stealth = stealth::global();
+        assert!(
+            !stealth.rotation_allowed(&identity),
+            "a 403 must pin the identity it was served to"
+        );
+        let wait = match stealth.decision(&identity) {
+            Decision::Delay(wait) => wait,
+            Decision::Reject { retry_after, .. } => retry_after,
+            other => panic!("expected the identity to wait, got {other:?}"),
+        };
+        assert!(
+            wait >= Duration::from_secs(9 * 60),
+            "the cooldown must outlast the retry window, got {wait:?}"
+        );
+
+        // The shared circuit refuses until the upstream's window closes, and it says when.
+        let early = control.acquire().await.expect_err("the circuit must hold");
+        assert!(early.retry_after.is_some());
+
+        tokio::time::sleep(Duration::from_millis(1_100)).await;
+        let permit = control
+            .acquire()
+            .await
+            .expect("the same account can still be retried locally");
+        drop(permit);
+        assert!(
+            !stealth.rotation_allowed(&identity),
+            "waiting must not silently release the pin"
+        );
     }
 }
