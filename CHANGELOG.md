@@ -1,6 +1,6 @@
 # 更新日志
 
-## 未发布
+## v1.2.0 — 2026-12-10
 
 ### 设备身份与传输指纹（Stealth Layer）
 
@@ -9,9 +9,15 @@
 - 请求节律改为分布抽样（打字、思考、停顿），只作用于消息发送与附件上传两类请求，控制面请求不受影响；WebSocket 心跳不再固定为标称间隔。
 - 新增身份姿态跟踪：429 / 403 / 人机验证 / 401 / 5xx 分别映射为速率、挑战、封禁、凭据过期与传输信号，被降级的身份在 sticky 窗口内保留而不轮换。
 - 传输面新增可选的 TLS 指纹配置（TLS 1.3 套件与密钥交换组顺序、ALPN、版本集），失败可单独回退。
-- 传输剖面按账号派生：同一账号的连接复用同一套 TLS 套件顺序，不同账号不再共享一张 JA3。
+- 传输剖面按账号派生，并同时覆盖 REST 与 WebSocket：同一账号的两条连接复用同一套 TLS 套件顺序，不同账号不再共享一张 JA3，长驻的 WebSocket 也不再回到默认 rustls 剖面。
 - 会话进度上报间隔随设备身份抖动，同一账号的多个槽位不会齐步上报。
 - 全部行为由 `STEALTH_*` 环境变量控制，不进入 `config.toml`；回退开关互相独立，`STEALTH_ENABLED=0` 完整恢复回退前的请求头、设备命名与连接面（`t8` 逐项对比验证）。见 [docs/configuration.md](docs/configuration.md) 与 [docs/stealth-layer-design.md](docs/stealth-layer-design.md) §15。
+
+### 已知限制
+
+- 传输面熵有限：`wire_roll` 只决定套件顺序的两种排列，身份之间不是一人一张 JA3；JA4 扩展顺序、GREASE、ECH 与 h2 SETTINGS 在 rustls/reqwest 层内拿不到，本构建也不宣称 h2。
+- 源 IP/ASN 与 `STEALTH_TZ` / `STEALTH_LOCALE` 的一致性仍在层外，需要按出口 IP 反查后注入。
+- `STEALTH_ENABLED=0` 的回退对已注册且处于 sticky 窗口内的槽位不生效，`DeviceRegistration::legacy()` 只在空槽位上走到；另有注册 version 来源、`CipherProfile` / `KxProfile` 生产不可达、哨兵两处口径不同三项，均记录在 [docs/stealth-layer-design.md](docs/stealth-layer-design.md) §15.6.1，尚未修改代码。
 
 ## v1.1.3 — 2026-12-09
 
