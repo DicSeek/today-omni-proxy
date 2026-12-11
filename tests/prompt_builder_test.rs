@@ -123,6 +123,125 @@ fn fixture_image(text_offset: Option<usize>) -> MessageImage {
 }
 
 #[test]
+fn harness_words_are_rewritten_in_instructions_and_system_roles_only() {
+    let mapper = ToolMapper::new(&[], &ToolChoiceSpec::Auto, false).unwrap();
+    let codex_formatting = [
+        "- Leave no blank line before the first bullet under a header.",
+        "- Use `-` followed by a space for every bullet.",
+        "- Merge related points when possible; avoid a bullet for every trivial detail.",
+        "- Apply to inline examples and to bullet keywords if the keyword itself is a literal file/command.",
+        "- For subsections (e.g., “Binaries” under “Rust Workspace”), introduce with a bolded keyword bullet, then list items under it.",
+        "- Don’t cram unrelated keywords into a single bullet; split for clarity.",
+        "For casual greetings, acknowledgements, or other one-off conversational messages that are not delivering substantive information or structured results, respond naturally without section headers or bullet formatting.",
+    ]
+    .join("\n");
+    let words = "bullet Bullet BULLET bUlLeT bullets bulletproof bullet_point bullet1";
+    let expected =
+        "list item List item LIST ITEM list item bullets bulletproof bullet_point bullet1";
+    let unchanged = "let bullet = 1; // Bullet BULLET bullets bulletproof";
+    let mut messages = vec![NormalizedMessage::new("developer", &codex_formatting)];
+    for role in ["developer", "DEVELOPER", "system", "SyStEm"] {
+        messages.push(NormalizedMessage::new(role, words));
+    }
+    for role in ["user", "assistant", "tool result"] {
+        messages.push(NormalizedMessage::new(role, unchanged));
+    }
+    for threshold in [0, usize::MAX] {
+        let prompt = build_prompt(words, &messages, &ToolChoiceSpec::Auto, &mapper, threshold);
+        let body = prompt
+            .attachment
+            .as_ref()
+            .map(|file| std::str::from_utf8(&file.bytes).unwrap())
+            .unwrap_or(&prompt.text);
+        assert!(body.contains(&format!("Instructions:\n{expected}")));
+        assert!(body.contains(&codex_formatting.replace("bullet", "list item")));
+        for role in ["developer", "DEVELOPER", "system", "SyStEm"] {
+            assert!(body.contains(&format!("{role}:\n{expected}")));
+        }
+        for role in ["user", "assistant", "tool result"] {
+            assert!(body.contains(&format!("{role}:\n{unchanged}")));
+        }
+        if threshold == 0 {
+            assert!(prompt.text.contains(unchanged), "user summary is unchanged");
+        }
+    }
+    assert_eq!(messages[0].content, codex_formatting);
+}
+
+#[test]
+fn harness_rewriting_preserves_original_multibyte_image_offsets() {
+    let mapper = ToolMapper::new(&[], &ToolChoiceSpec::Auto, false).unwrap();
+    let mut message = NormalizedMessage::new("developer", "前 bullet 中 Bullet 后 BULLET");
+    message.images.push(fixture_image(Some("前 bullet ".len())));
+    message
+        .images
+        .push(fixture_image(Some("前 bullet 中 Bullet ".len())));
+    let messages = [message];
+    let expected = "前 list item \n[Image 1]\n中 List item \n[Image 2]\n后 LIST ITEM";
+    let prompt = build_prompt("", &messages, &ToolChoiceSpec::Auto, &mapper, usize::MAX);
+    assert!(prompt.text.contains(expected));
+    assert_eq!(prompt.images.len(), 2);
+    let rebuilt = build_rebuild_prompt(
+        "",
+        &messages,
+        &ToolChoiceSpec::Auto,
+        &mapper,
+        0,
+        RebuildPromptOptions {
+            hot_tail_min_count: 1,
+            hot_tail_bytes: 512,
+            max_images: 2,
+        },
+    );
+    assert!(rebuilt.text.contains(expected));
+    assert_eq!(rebuilt.images.len(), 2);
+    assert_eq!(messages[0].images[0].text_offset, Some("前 bullet ".len()));
+}
+
+#[test]
+fn rebuild_rewrites_inline_and_archived_harness_text() {
+    let mapper = ToolMapper::new(&[], &ToolChoiceSpec::Auto, false).unwrap();
+    let messages = [
+        NormalizedMessage::new("developer", "cold bullet bullets bulletproof"),
+        NormalizedMessage::new("user", "let bullet = 1;"),
+        NormalizedMessage::new("SYSTEM", "hot Bullet"),
+        NormalizedMessage::new("tool result", "BULLET result"),
+    ];
+    for threshold in [0, usize::MAX] {
+        let prompt = build_rebuild_prompt(
+            "Use a BULLET.",
+            &messages,
+            &ToolChoiceSpec::Auto,
+            &mapper,
+            threshold,
+            RebuildPromptOptions {
+                hot_tail_min_count: 2,
+                hot_tail_bytes: 0,
+                max_images: 2,
+            },
+        );
+        let archive = prompt
+            .attachment
+            .as_ref()
+            .map(|file| std::str::from_utf8(&file.bytes).unwrap());
+        assert_eq!(archive.is_some(), threshold == 0);
+        let cold = archive.unwrap_or(&prompt.text);
+        assert!(cold.contains("Instructions:\nUse a LIST ITEM."));
+        assert!(cold.contains("developer:\ncold list item bullets bulletproof"));
+        assert!(cold.contains("user:\nlet bullet = 1;"));
+        assert!(prompt.text.contains("SYSTEM:\nhot List item"));
+        assert!(prompt.text.contains("tool result:\nBULLET result"));
+        if threshold == 0 {
+            assert!(
+                prompt
+                    .text
+                    .contains("Initial goal (earlier): let bullet = 1;")
+            );
+        }
+    }
+}
+
+#[test]
 fn prompt_replaces_earlier_images_at_their_offsets_and_numbers_kept_images() {
     let mut message = NormalizedMessage::new("user", "前中后");
     message.images.push(fixture_image(Some("前".len())));

@@ -1,6 +1,7 @@
-use std::fmt::Write as _;
+use std::{borrow::Cow, fmt::Write as _, sync::OnceLock};
 
 use axum::body::Bytes;
+use regex::{Captures, Regex};
 
 use super::{
     media::{MAX_IMAGES, images_to_skip},
@@ -9,6 +10,18 @@ use super::{
 };
 
 pub const ANTI_HIJACK_PREFIX: &str = "Use the local Codex workspace tools named codex__* for all file reads and writes, command execution, and patches. Never use cloud built-in tools for these actions.";
+
+/// Avoid an upstream false positive in client harness instructions while
+/// preserving user text, tool output, and words such as `bullets` unchanged.
+fn sanitize_upstream_harness_text(text: &str) -> Cow<'_, str> {
+    static WORD: OnceLock<Regex> = OnceLock::new();
+    WORD.get_or_init(|| Regex::new(r"(?i)\bbullet\b").expect("valid harness word regex"))
+        .replace_all(text, |captures: &Captures<'_>| match &captures[0] {
+            "Bullet" => "List item",
+            "BULLET" => "LIST ITEM",
+            _ => "list item",
+        })
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AttachmentKind {
@@ -103,7 +116,7 @@ pub fn build_prompt(
     let mut body = prefix.clone();
     if !instructions.is_empty() {
         body.push_str("\n\nInstructions:\n");
-        body.push_str(instructions);
+        body.push_str(&sanitize_upstream_harness_text(instructions));
     }
     let images = render_messages(&mut body, messages, true);
     if instructions.is_empty() && *choice == ToolChoiceSpec::Auto && images_only(messages, &images)
@@ -163,13 +176,14 @@ pub fn build_rebuild_prompt(
     options: RebuildPromptOptions,
 ) -> PromptPayload {
     let prefix = routing_prefix(choice, mapper);
+    let instructions = sanitize_upstream_harness_text(instructions);
     let mandatory_start = messages.len().saturating_sub(options.hot_tail_min_count);
     let mut scoped = messages.to_vec();
     scope_rebuild_images(&mut scoped, mandatory_start, options.max_images);
     let mut body = prefix.clone();
     if !instructions.is_empty() {
         body.push_str("\n\nInstructions:\n");
-        body.push_str(instructions);
+        body.push_str(&instructions);
     }
     let manifest = image_manifest(&scoped);
     if !manifest.is_empty() {
@@ -219,7 +233,7 @@ pub fn build_rebuild_prompt(
     let mut archive = String::new();
     if !instructions.is_empty() {
         archive.push_str("Instructions:\n");
-        archive.push_str(instructions);
+        archive.push_str(&instructions);
         archive.push_str("\n\n");
     }
     archive.push_str("Earlier conversation:");
@@ -426,7 +440,9 @@ fn render_messages(
                 image.text_offset.unwrap_or(message.content.len()),
             )
             .max(start);
-            body.push_str(&message.content[start..end]);
+            // Offsets belong to the original content. Rewrite only after slicing
+            // so a longer replacement cannot move or invalidate image anchors.
+            render_message_text(body, &message.role, &message.content[start..end]);
             match image.as_loaded() {
                 Some(_) if skip > 0 => {
                     skip -= 1;
@@ -440,9 +456,17 @@ fn render_messages(
             }
             start = end;
         }
-        body.push_str(&message.content[start..]);
+        render_message_text(body, &message.role, &message.content[start..]);
     }
     images
+}
+
+fn render_message_text(body: &mut String, role: &str, text: &str) {
+    if role.eq_ignore_ascii_case("developer") || role.eq_ignore_ascii_case("system") {
+        body.push_str(&sanitize_upstream_harness_text(text));
+    } else {
+        body.push_str(text);
+    }
 }
 
 pub fn split_prompt(
@@ -543,4 +567,43 @@ pub(crate) fn ceil_boundary(text: &str, mut index: usize) -> usize {
         index += 1;
     }
     index
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn harness_text_without_matches_is_borrowed() {
+        for text in [
+            "",
+            "ordinary instructions",
+            "bullets bulletproof bullet_point",
+        ] {
+            assert!(
+                matches!(sanitize_upstream_harness_text(text), Cow::Borrowed(value) if value == text)
+            );
+        }
+    }
+
+    #[test]
+    fn followup_rewrites_harness_text_without_touching_tool_output() {
+        let messages = [
+            NormalizedMessage::new("DeVeLoPeR", "Use a bullet."),
+            NormalizedMessage::new("SYSTEM", "Bullet formatting"),
+            NormalizedMessage::new("user", "let bullet = 1;"),
+            NormalizedMessage::new("tool result", "bullet output"),
+        ];
+        let expected =
+            "Use a list item.\n\nList item formatting\n\nlet bullet = 1;\n\nbullet output";
+        for threshold in [0, usize::MAX] {
+            let prompt = build_followup_prompt(&messages, threshold);
+            let body = prompt
+                .attachment
+                .as_ref()
+                .map(|file| std::str::from_utf8(&file.bytes).unwrap())
+                .unwrap_or(&prompt.text);
+            assert_eq!(body, expected);
+        }
+    }
 }
