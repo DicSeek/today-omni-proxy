@@ -1,5 +1,18 @@
 # 更新日志
 
+## v1.2.1 — 2026-12-11
+
+### 修复 Codex 新会话首轮拒答
+
+- 在 `src/bridge/prompt_builder.rs` 中新增 `sanitize_upstream_harness_text`，对 `instructions` 以及 `developer` / `system` 角色消息中的独立英文词 `bullet`（按词边界 `(?i)\bbullet\b` 保留大小写风格）替换为语义等价的 `list item` / `List item` / `LIST ITEM`，规避 Today AI 等上游内容过滤对 Codex 内置格式化说明词的误判拦截。
+- `build_prompt`、`build_rebuild_prompt`（含内联与 `context.md` 归档分支）及 `render_messages` 均接入该处理；改写发生在按原始 `image.text_offset` 切片之后，确保多模态图文锚点字节偏移不被破坏。
+- `user`、`assistant` 与工具结果消息保持原样透传，同时完整保留 `bullets`、`bulletproof`、`bullet_point` 等词，避免误伤用户代码标识符与测试用例。
+- 在 `tests/prompt_builder_test.rs` 补充系统提示词脱敏、多字节图文偏移与重建归档路径集成测试；详见 [docs/codex-first-turn-refusal-fix-plan.md](docs/codex-first-turn-refusal-fix-plan.md)。
+
+### 构建与发布流程
+
+- 将 `Cargo.toml` 版本及 `[workspace.package]` 元数据规范化为 `1.2.1`（补全 `keywords` 与工作区版本继承），并在 `.github/workflows/release.yml` 补充 `pull_request` 验证触发条件（Tag 推送触发构建与发布）。
+
 ## v1.2.0 — 2026-12-10
 
 ### 设备身份与传输指纹（Stealth Layer）

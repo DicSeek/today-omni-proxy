@@ -1,15 +1,25 @@
 [package]
 name = "today-codex-gateway"
-version = "1.2.0"
-edition = "2024"
-rust-version = "1.100"
-license = "GPL-3.0-only"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
 description = "Standalone local OpenAI Responses & Chat Completions gateway for Today AI (todayai.cn) with native device-tool RPC optimized for Codex"
 readme = "README.md"
+repository.workspace = true
+keywords = ["openai", "responses", "codex", "gateway", "proxy"]
+categories = ["command-line-utilities", "web-programming::http-server"]
 
 [workspace]
 members = ["."]
 resolver = "3"
+
+[workspace.package]
+version = "1.2.1"
+edition = "2024"
+rust-version = "1.100"
+license = "GPL-3.0-only"
+repository = "https://github.com/DicSeek/today-omni-proxy"
 
 [[bin]]
 name = "today-gw"
