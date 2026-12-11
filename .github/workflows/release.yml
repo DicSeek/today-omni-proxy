@@ -85,6 +85,6 @@ jobs:
       - name: Generate SHA256 checksums
         working-directory: dist
         run: sha256sum today-gw-* > SHA256SUMS.txt
-      - uses: softprops/action-gh-release@v2
+      - uses: softprops/action-gh-release@v3
         with:
           files: dist/*
